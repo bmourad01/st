@@ -437,7 +437,7 @@ static struct {
 	uint state;
 } mev = { 0, AnyButton, 0, 0 };
 static int bypasskeystate;
-static int mouserow = -1, mousecol = -1;
+static uint buttons; /* bit field of pressed buttons */
 
 static struct {
 	int active;
@@ -465,66 +465,88 @@ evrowy(int y)
 	return y < 0 ? -1 : y / win.ch; /* Pixel2Row */
 }
 
+/*
+ * Mouse reporting as in upstream st: motion is reported with the buttons
+ * that are actually held (or as "no button"). urxvt reports motion with the
+ * last pressed button, which after a wheel event makes applications using
+ * any-event tracking (1003) scroll whenever the mouse moves.
+ */
 void
 mousereport(XEvent *e)
 {
-	int buttonnumber, state = 0, x, y, code, len, release;
+	int len, btn, code;
+	int x = LIMIT_RET(evcolx(e->xbutton.x), 0, tiscols() - 1);
+	int y = LIMIT_RET(evrowy(e->xbutton.y), 0, tisrows() - 1);
+	int state = e->xbutton.state;
 	char buf[64];
-
-	release = e->type == ButtonRelease;
-	x = 1 + LIMIT_RET(evcolx(e->xbutton.x), 0, tiscols() - 1);
-	y = 1 + LIMIT_RET(evrowy(e->xbutton.y), 0, tisrows() - 1);
+	static int ox, oy;
 
 	if (e->type == MotionNotify) {
-		if (x == mouserow && y == mousecol)
+		if (x == ox && y == oy)
 			return;
-		mouserow = x;
-		mousecol = y;
-		state += 32;
-	}
-
-	if (mev.button == AnyButton) {
-		buttonnumber = 3;
+		if (!IS_SET(MODE_MOUSEMOTION) && !IS_SET(MODE_MOUSEMANY))
+			return;
+		/* MODE_MOUSEMOTION: no reporting if no button is pressed */
+		if (IS_SET(MODE_MOUSEMOTION) && buttons == 0)
+			return;
+		/* Set btn to lowest-numbered pressed button, or 12 if no
+		 * buttons are pressed. */
+		for (btn = 1; btn <= 11 && !(buttons & (1<<(btn-1))); btn++)
+			;
+		code = 32;
 	} else {
-		buttonnumber = mev.button - Button1;
-		if (buttonnumber > 10)
+		btn = e->xbutton.button;
+		/* Only buttons 1 through 11 can be encoded */
+		if (btn < 1 || btn > 11)
 			return;
-		else if (buttonnumber >= 7)
-			buttonnumber += 128 - 7;
-		else if (buttonnumber >= 3)
-			buttonnumber += 64 - 3;
+		if (e->type == ButtonRelease) {
+			/* MODE_MOUSEX10: no button release reporting */
+			if (IS_SET(MODE_MOUSEX10))
+				return;
+			/* Don't send release events for the scroll wheel */
+			if (btn >= 4 && btn <= 7)
+				return;
+		}
+		code = 0;
 	}
 
-	if (IS_SET(MODE_MOUSEX10)) {
-		/* do not report ButtonRelease, no state info allowed */
-		if (release)
-			return;
-	} else {
-		state += ((mev.state & ShiftMask) ? 4 : 0)
-		       + ((mev.state & xw.metamask) ? 8 : 0)
-		       + ((mev.state & ControlMask) ? 16 : 0);
-	}
+	ox = x;
+	oy = y;
 
-	code = 32 + (release ? 3 : buttonnumber) + state;
+	/* Encode btn into code. If no button is pressed for a motion event in
+	 * MODE_MOUSEMANY, then encode it as a release. */
+	if ((!IS_SET(MODE_MOUSESGR) && e->type == ButtonRelease) || btn == 12)
+		code += 3;
+	else if (btn >= 8)
+		code += 128 + btn - 8;
+	else if (btn >= 4)
+		code += 64 + btn - 4;
+	else
+		code += btn - 1;
+
+	if (!IS_SET(MODE_MOUSEX10)) {
+		code += ((state & ShiftMask  ) ?  4 : 0)
+		      + ((state & Mod1Mask   ) ?  8 : 0) /* meta key: alt */
+		      + ((state & ControlMask) ? 16 : 0);
+	}
 
 	if (IS_SET(MODE_MOUSESGR)) {
 		len = snprintf(buf, sizeof(buf), "\033[<%d;%d;%d%c",
-		               buttonnumber + state, x, y, release ? 'm' : 'M');
+				code, x+1, y+1,
+				e->type == ButtonRelease ? 'm' : 'M');
 	} else if (IS_SET(MODE_MOUSEURXVT)) {
-		len = snprintf(buf, sizeof(buf), "\033[%d;%d;%dM", code, x, y);
+		len = snprintf(buf, sizeof(buf), "\033[%d;%d;%dM",
+				32+code, x+1, y+1);
 	} else if (IS_SET(MODE_MOUSEUTF8)) {
 		len = snprintf(buf, sizeof(buf), "\033[M");
-		if (code < 128) {
-			buf[len++] = code;
-		} else {
-			buf[len++] = 0xc0 + (code >> 6);
-			buf[len++] = 0x80 + (code & 0x3f);
-		}
-		len += utf8encode(32 + x, buf + len);
-		len += utf8encode(32 + y, buf + len);
-	} else {
+		len += utf8encode(32+code, buf + len);
+		len += utf8encode(32+x+1, buf + len);
+		len += utf8encode(32+y+1, buf + len);
+	} else if (x < 223 && y < 223) {
 		len = snprintf(buf, sizeof(buf), "\033[M%c%c%c",
-		               code, (char)(32 + x), (char)(32 + y));
+				32+code, 32+x+1, 32+y+1);
+	} else {
+		return;
 	}
 
 	ttywrite(buf, len, 0);
@@ -555,7 +577,8 @@ bpress(XEvent *e)
 	int reportmode = 0, clickintime, col, row, rect;
 	uint mods = ShiftMask|ControlMask|xw.metamask|xw.level3mask;
 
-	bypasskeystate = ev->state & (xw.metamask | ShiftMask);
+	/* like st, Shift bypasses the mouse reporting */
+	bypasskeystate = ev->state & ShiftMask;
 	if (!bypasskeystate)
 		reportmode = IS_SET(MODE_MOUSE);
 
@@ -569,12 +592,12 @@ bpress(XEvent *e)
 	    readlineclick(col, row))
 		return;
 
+	if (BETWEEN(ev->button, 1, 11))
+		buttons |= 1 << (ev->button - 1);
+
 	clickintime = ev->time - mev.time < multiclicktime;
 
 	if (reportmode) {
-		/* save the xbutton state (for ButtonRelease) */
-		mev.state = ev->state;
-		mev.button = ev->button;
 		mousereport(e);
 	} else {
 		if (ev->button != mev.button)
@@ -621,6 +644,9 @@ brelease(XEvent *e)
 	int reportmode = 0, lines, row;
 	struct timespec now;
 
+	if (BETWEEN(ev->button, 1, 11))
+		buttons &= ~(1 << (ev->button - 1));
+
 	if (!bypasskeystate)
 		reportmode = IS_SET(MODE_MOUSE);
 
@@ -634,12 +660,7 @@ brelease(XEvent *e)
 		return;
 
 	if (reportmode) {
-		/* don't report release of wheel "buttons" */
-		if (ev->button >= 4 && ev->button <= 7)
-			return;
-		mev.button = ev->button;
 		mousereport(e);
-		mev.button = AnyButton;
 		return;
 	}
 
@@ -707,13 +728,10 @@ bmotion(XEvent *e)
 	uint state;
 	struct timespec now;
 
-	if (!bypasskeystate &&
-	    ((IS_SET(MODE_MOUSEMOTION) &&
-	      (ev->state & (Button1Mask|Button2Mask|Button3Mask))) ||
-	     IS_SET(MODE_MOUSEMANY)))
+	if (IS_SET(MODE_MOUSE) && !(ev->state & ShiftMask)) {
 		mousereport(e);
-	if (IS_SET(MODE_MOUSE) && !bypasskeystate)
 		return;
+	}
 
 	if (matcherpending())
 		return;

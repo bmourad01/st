@@ -50,7 +50,7 @@ Supported resources: `font` (urxvt font list, e.g.
   `selection`.
 * Keysym bindings use urxvt's syntax and matching (modifiers of a binding
   only need to be a subset of the pressed ones).
-* Mouse modes 1005 and 1015, 1010/1011.
+* Mouse modes 1005 and 1015, 1010/1011 (the encodings only).
 
 ## What is deliberately different
 
@@ -73,5 +73,11 @@ Supported resources: `font` (urxvt font list, e.g.
   Ctrl+Shift), no option-popup/selection-popup menus, no daemon mode
   (urxvtd/urxvtc), no matcher:list/matcher:select.
 * Dragging that starts on a URL doesn't select text.
+* Mouse reporting is st's: motion is reported with the buttons actually
+  held. urxvt keeps reporting the last pressed button, so after a wheel
+  event every mouse move is sent as "wheel + motion" to applications using
+  any-event tracking (1003), which makes e.g. pi's TUI scroll when the
+  mouse moves. Like in st, only Shift bypasses mouse reporting (urxvt also
+  uses Meta).
 
 `linedraw.h` is taken from rxvt-unicode (GPL-3.0-or-later).
