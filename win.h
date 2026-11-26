@@ -43,5 +43,6 @@ int xstartdraw(void);
 void xximspot(int, int);
 int xgetmode(void);
 void xsetcursorcells(int);
+void xnocursor(void);
 void xsetclipboard(char *);
 void xpasteprimary(void);

@@ -41,6 +41,10 @@ Ctrl/Alt-arrow keysyms, geometry 80x-2) are not needed.
   `selection`.
 * Key bindings in `config.h` use urxvt's keysym syntax and matching
   (modifiers of a binding only need to be a subset of the pressed ones).
+* Images drawn into the terminal window by `w3mimgdisplay` (w3m,
+  ranger's `preview_images_method w3m`) work: like urxvt, the text is drawn
+  into a child window of `$WINDOWID`, and only the cells that changed are
+  copied to the window, so images stay until the text below them changes.
 * Mouse modes 1005 and 1015, 1010/1011 (the encodings only).
 
 ## What is deliberately different

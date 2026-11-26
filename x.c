@@ -111,7 +111,8 @@ typedef struct {
 typedef struct {
   Display *dpy;
   Colormap cmap;
-  Window win;
+  Window top; /* top level window, WINDOWID */
+  Window win; /* the text window, a child of top (like urxvt's vt) */
   Drawable buf;
   GlyphFontSpec *specbuf; /* font spec buffer used for rendering */
   Atom xembed, wmdeletewin, netwmname, netwmiconname, netwmpid;
@@ -192,6 +193,11 @@ static void xunloadfont(Font *);
 static void xunloadfonts(void);
 static void xsetenv(void);
 static void xsetalpha(void);
+static void xdamageall(void);
+static void xdamage(int, int, int);
+static void xdamageline(const Glyph *, int, int, int);
+static int fulldamage = 1;
+static int lastcx, lastcy = -1, lastcw; /* where the cursor was drawn */
 static void xseturgency(int);
 
 static void expose(XEvent *);
@@ -286,7 +292,7 @@ clipcopy(const Arg *dummy) {
     free(xsel.clipboard);
     xsel.clipboard = xstrdup(xsel.primary);
     clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
-    XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
+    XSetSelectionOwner(xw.dpy, clipboard, xw.top, CurrentTime);
   }
 }
 
@@ -295,13 +301,13 @@ clippaste(const Arg *dummy) {
   Atom clipboard;
 
   clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
-  XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard, xw.win,
+  XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard, xw.top,
                     CurrentTime);
 }
 
 void
 selpaste(const Arg *dummy) {
-  XConvertSelection(xw.dpy, XA_PRIMARY, xsel.xtarget, XA_PRIMARY, xw.win,
+  XConvertSelection(xw.dpy, XA_PRIMARY, xsel.xtarget, XA_PRIMARY, xw.top,
                     CurrentTime);
 }
 
@@ -715,9 +721,9 @@ bmotion(XEvent *e) {
   if (!(ev->state & (Button1Mask | Button3Mask)))
     return;
 
-  while (XCheckTypedWindowEvent(xw.dpy, xw.win, MotionNotify, e))
+  while (XCheckTypedWindowEvent(xw.dpy, xw.top, MotionNotify, e))
     ;
-  XQueryPointer(xw.dpy, xw.win, &r, &c, &rx, &ry, &ev->x, &ev->y, &state);
+  XQueryPointer(xw.dpy, xw.top, &r, &c, &rx, &ry, &ev->x, &ev->y, &state);
   ev->state = state;
 
   row = LIMIT_RET(evrowy(ev->y), 0, tisrows() - 1);
@@ -858,7 +864,7 @@ selnotify(XEvent *e) {
     return;
 
   do {
-    if (XGetWindowProperty(xw.dpy, xw.win, property, ofs, BUFSIZ / 4, False,
+    if (XGetWindowProperty(xw.dpy, xw.top, property, ofs, BUFSIZ / 4, False,
                            AnyPropertyType, &type, &format, &nitems, &rem,
                            &data)) {
       fprintf(stderr, "Clipboard allocation failed\n");
@@ -873,7 +879,7 @@ selnotify(XEvent *e) {
        * PropertyNotify events anymore.
        */
       MODBIT(xw.attrs.event_mask, 0, PropertyChangeMask);
-      XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask, &xw.attrs);
+      XChangeWindowAttributes(xw.dpy, xw.top, CWEventMask, &xw.attrs);
       incr = 0;
     }
 
@@ -884,13 +890,13 @@ selnotify(XEvent *e) {
        * chunk of data.
        */
       MODBIT(xw.attrs.event_mask, 1, PropertyChangeMask);
-      XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask, &xw.attrs);
+      XChangeWindowAttributes(xw.dpy, xw.top, CWEventMask, &xw.attrs);
       incr = 1;
 
       /*
        * Deleting the property is the transfer start signal.
        */
-      XDeleteProperty(xw.dpy, xw.win, (int)property);
+      XDeleteProperty(xw.dpy, xw.top, (int)property);
       XFree(data);
       continue;
     }
@@ -909,7 +915,7 @@ selnotify(XEvent *e) {
    * Deleting the property again tells the selection owner to send the
    * next data chunk in the property.
    */
-  XDeleteProperty(xw.dpy, xw.win, (int)property);
+  XDeleteProperty(xw.dpy, xw.top, (int)property);
 
   if (!incr) {
     if (buflen)
@@ -932,7 +938,7 @@ xsetclipboard(char *str) {
   free(xsel.clipboard);
   xsel.clipboard = str;
   clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
-  XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
+  XSetSelectionOwner(xw.dpy, clipboard, xw.top, CurrentTime);
 }
 
 void
@@ -1019,8 +1025,8 @@ setsel(char *str, Time t) {
   free(xsel.primary);
   xsel.primary = str;
 
-  XSetSelectionOwner(xw.dpy, XA_PRIMARY, xw.win, t);
-  if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.win) {
+  XSetSelectionOwner(xw.dpy, XA_PRIMARY, xw.top, t);
+  if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.top) {
     free(xsel.primary);
     xsel.primary = NULL;
     selhide();
@@ -1057,6 +1063,8 @@ xresize(int col, int row) {
   win.th = row * win.ch;
 
   XFreePixmap(xw.dpy, xw.buf);
+  XResizeWindow(xw.dpy, xw.win, win.w, win.h);
+  xdamageall();
   xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
   XftDrawChange(xw.draw, xw.buf);
   xclear(0, 0, win.w, win.h);
@@ -1116,6 +1124,7 @@ xloadcols(void) {
     }
   xsetalpha();
   loaded = 1;
+  xdamageall();
 }
 
 /* the [alpha] of the urxvt background colour, premultiplied */
@@ -1164,6 +1173,7 @@ xsetcolorname(int x, const char *name) {
   if (x == defaultbg)
     xsetalpha();
 
+  xdamageall();
   return 0;
 }
 
@@ -1205,7 +1215,7 @@ xhints(void) {
     sizeh->win_gravity = xgeommasktogravity(xw.gm);
   }
 
-  XSetWMProperties(xw.dpy, xw.win, NULL, NULL, NULL, 0, sizeh, &wm, &class);
+  XSetWMProperties(xw.dpy, xw.top, NULL, NULL, NULL, 0, sizeh, &wm, &class);
   XFree(sizeh);
 }
 
@@ -1556,9 +1566,9 @@ setfontres(const char *res) {
   xhints();
 
   /* SMART_RESIZE: keep the window edge that is nearer the screen edge */
-  XTranslateCoordinates(xw.dpy, xw.win, DefaultRootWindow(xw.dpy), 0, 0, &x, &y,
+  XTranslateCoordinates(xw.dpy, xw.top, DefaultRootWindow(xw.dpy), 0, 0, &x, &y,
                         &child);
-  XGetGeometry(xw.dpy, xw.win, &r, &x1, &y1, &w1, &h1, &bw, &d);
+  XGetGeometry(xw.dpy, xw.top, &r, &x1, &y1, &w1, &h1, &bw, &d);
   x1 = (DisplayWidth(xw.dpy, xw.scr) - oldw) / 2;
   y1 = (DisplayHeight(xw.dpy, xw.scr) - oldh) / 2;
   dx = oldw - win.w;
@@ -1571,7 +1581,7 @@ setfontres(const char *res) {
     dy = 0;
   else if (y == y1)
     dy /= 2;
-  XMoveResizeWindow(xw.dpy, xw.win, x + dx, y + dy, win.w, win.h);
+  XMoveResizeWindow(xw.dpy, xw.top, x + dx, y + dy, win.w, win.h);
 
   cresize(win.w, win.h);
   redraw();
@@ -1643,7 +1653,7 @@ ximopen(Display *dpy) {
   if (xw.ime.xic == NULL) {
     xw.ime.xic =
       XCreateIC(xw.ime.xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
-                XNClientWindow, xw.win, XNDestroyCallback, &icdestroy, NULL);
+                XNClientWindow, xw.top, XNDestroyCallback, &icdestroy, NULL);
   }
   if (xw.ime.xic == NULL)
     fprintf(stderr, "XCreateIC: Could not create input context.\n");
@@ -1680,6 +1690,7 @@ xinit(int cols, int rows) {
   pid_t thispid = getpid();
   XColor xmousefg, xmousebg;
   XVisualInfo vis;
+  XSetWindowAttributes wattrs;
 
   xw.scr = XDefaultScreen(xw.dpy);
   root = XRootWindow(xw.dpy, xw.scr);
@@ -1732,12 +1743,24 @@ xinit(int cols, int rows) {
                         ButtonPressMask | ButtonReleaseMask;
   xw.attrs.colormap = xw.cmap;
 
-  xw.win = XCreateWindow(
+  xw.top = XCreateWindow(
     xw.dpy, root, xw.l, xw.t, win.w, win.h, 0, xw.depth, InputOutput, xw.vis,
     CWBackPixel | CWBorderPixel | CWBitGravity | CWEventMask | CWColormap,
     &xw.attrs);
   if (parent != root)
-    XReparentWindow(xw.dpy, xw.win, parent, xw.l, xw.t);
+    XReparentWindow(xw.dpy, xw.top, parent, xw.l, xw.t);
+
+  /*
+   * Like urxvt, the text is drawn into a child window. Programs drawing
+   * images into the terminal (w3mimgdisplay, used by w3m and ranger) use
+   * the child of WINDOWID with the depth of its parent.
+   */
+  wattrs = xw.attrs;
+  wattrs.event_mask = ExposureMask;
+  xw.win = XCreateWindow(
+    xw.dpy, xw.top, 0, 0, win.w, win.h, 0, xw.depth, InputOutput, xw.vis,
+    CWBackPixel | CWBorderPixel | CWBitGravity | CWEventMask | CWColormap,
+    &wattrs);
 
   memset(&gcvalues, 0, sizeof(gcvalues));
   gcvalues.graphics_exposures = False;
@@ -1782,16 +1805,17 @@ xinit(int cols, int rows) {
   xw.wmdeletewin = XInternAtom(xw.dpy, "WM_DELETE_WINDOW", False);
   xw.netwmname = XInternAtom(xw.dpy, "_NET_WM_NAME", False);
   xw.netwmiconname = XInternAtom(xw.dpy, "_NET_WM_ICON_NAME", False);
-  XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
+  XSetWMProtocols(xw.dpy, xw.top, &xw.wmdeletewin, 1);
 
   xw.netwmpid = XInternAtom(xw.dpy, "_NET_WM_PID", False);
-  XChangeProperty(xw.dpy, xw.win, xw.netwmpid, XA_CARDINAL, 32, PropModeReplace,
+  XChangeProperty(xw.dpy, xw.top, xw.netwmpid, XA_CARDINAL, 32, PropModeReplace,
                   (uchar *)&thispid, 1);
 
   win.mode = MODE_NUMLOCK;
   resettitle();
   xhints();
   XMapWindow(xw.dpy, xw.win);
+  XMapWindow(xw.dpy, xw.top);
   XSync(xw.dpy, False);
 
   clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
@@ -2215,7 +2239,14 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og) {
   int width;
   XRectangle r;
 
-  /* remove the old cursor */
+  /* remove the old cursor, the cursor cells are always copied */
+  if (lastcy >= 0)
+    xdamage(MAX(lastcx - 1, 0), lastcy, lastcx + lastcw + 1);
+  xdamage(MAX(ox - 1, 0), oy, ox + 2);
+  xdamage(MAX(cx - 1, 0), cy, cx + MAX(cursorcells, 2) + 1);
+  lastcx = cx;
+  lastcy = cy;
+  lastcw = MAX(cursorcells, 2);
   xdrawglyph(og, ox, oy);
 
   if (IS_SET(MODE_HIDE))
@@ -2280,7 +2311,7 @@ void
 xsetenv(void) {
   char buf[sizeof(long) * 8 + 1];
 
-  snprintf(buf, sizeof(buf), "%lu", xw.win);
+  snprintf(buf, sizeof(buf), "%lu", xw.top);
   setenv("WINDOWID", buf, 1);
 }
 
@@ -2295,8 +2326,8 @@ xseticontitle(char *p) {
   if (Xutf8TextListToTextProperty(xw.dpy, &p, 1, XUTF8StringStyle, &prop) !=
       Success)
     return;
-  XSetWMIconName(xw.dpy, xw.win, &prop);
-  XSetTextProperty(xw.dpy, xw.win, &prop, xw.netwmiconname);
+  XSetWMIconName(xw.dpy, xw.top, &prop);
+  XSetTextProperty(xw.dpy, xw.top, &prop, xw.netwmiconname);
   XFree(prop.value);
 }
 
@@ -2311,8 +2342,8 @@ xsettitle(char *p) {
   if (Xutf8TextListToTextProperty(xw.dpy, &p, 1, XUTF8StringStyle, &prop) !=
       Success)
     return;
-  XSetWMName(xw.dpy, xw.win, &prop);
-  XSetTextProperty(xw.dpy, xw.win, &prop, xw.netwmname);
+  XSetWMName(xw.dpy, xw.top, &prop);
+  XSetTextProperty(xw.dpy, xw.top, &prop, xw.netwmname);
   XFree(prop.value);
 }
 
@@ -2323,6 +2354,7 @@ xstartdraw(void) {
 
 void
 xdrawline(Line line, int x1, int y1, int x2) {
+  xdamageline(line, x1, y1, x2);
   int x, ox, numspecs;
   Glyph base, new;
   XftGlyphFontSpec *specs = xw.specbuf;
@@ -2349,9 +2381,103 @@ xdrawline(Line line, int x1, int y1, int x2) {
   }
 }
 
+/*
+ * Like urxvt, only the cells that changed are copied to the window: images
+ * other programs (w3mimgdisplay, used by w3m and ranger) draw into the
+ * window stay until the text below them changes.
+ */
+typedef struct {
+  int x, y, w, h;
+} Rect;
+
+static Rect *dmg;
+static int ndmg, dmgcap;
+static Glyph *onscreen; /* what is shown, rows * cols */
+static int oncols, onrows;
+
+static void
+xdamage(int x0, int y, int x1) {
+  int cols = win.cw ? win.tw / win.cw : 0, rows = win.ch ? win.th / win.ch : 0;
+  Rect r;
+
+  if (x1 <= x0 || y < 0 || y >= rows)
+    return;
+  r.x = x0 == 0 ? 0 : borderpx + x0 * win.cw;
+  r.w = (x1 >= cols ? win.w : borderpx + x1 * win.cw) - r.x;
+  r.y = y == 0 ? 0 : borderpx + y * win.ch;
+  r.h = (y == rows - 1 ? win.h : borderpx + (y + 1) * win.ch) - r.y;
+  if (ndmg == dmgcap) {
+    dmgcap = dmgcap ? dmgcap * 2 : 64;
+    dmg = xrealloc(dmg, dmgcap * sizeof(Rect));
+  }
+  dmg[ndmg++] = r;
+}
+
+/* compare a drawn line with what is shown, damage the differences */
+static void
+xdamageline(const Glyph *line, int x1, int y, int x2) {
+  int cols = win.cw ? win.tw / win.cw : 0, rows = win.ch ? win.th / win.ch : 0;
+  int x, x0 = -1, diff;
+  Glyph *o;
+
+  if (cols != oncols || rows != onrows) {
+    free(onscreen);
+    oncols = cols;
+    onrows = rows;
+    onscreen = xmalloc(MAX(cols * rows, 1) * sizeof(Glyph));
+    memset(onscreen, 0xff, MAX(cols * rows, 1) * sizeof(Glyph));
+    fulldamage = 1;
+  }
+  if (y < 0 || y >= rows)
+    return;
+
+  for (x = x1; x <= x2 && x <= cols; x++) {
+    diff = 0;
+    if (x < x2 && x < cols) {
+      o = &onscreen[y * cols + x];
+      diff = o->u != line[x].u || o->mode != line[x].mode ||
+             o->fg != line[x].fg || o->bg != line[x].bg ||
+             (line[x].mode & ATTR_BLINK);
+      *o = line[x];
+    }
+    if (diff && x0 < 0) {
+      x0 = x;
+    } else if (!diff && x0 >= 0) {
+      xdamage(x0, y, x);
+      x0 = -1;
+    }
+  }
+}
+
+/* the window contents are unknown: copy everything on the next draw */
+static void
+xdamageall(void) {
+  fulldamage = 1;
+  if (onscreen)
+    memset(onscreen, 0xff, MAX(oncols * onrows, 1) * sizeof(Glyph));
+}
+
+/* the cursor isn't drawn: the cells where it was must be copied */
+void
+xnocursor(void) {
+  if (lastcy >= 0)
+    xdamage(MAX(lastcx - 1, 0), lastcy, lastcx + lastcw + 1);
+  lastcy = -1;
+}
+
 void
 xfinishdraw(void) {
-  XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w, win.h, 0, 0);
+  int i;
+
+  if (fulldamage) {
+    XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w, win.h, 0, 0);
+  } else {
+    for (i = 0; i < ndmg; i++)
+      XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, dmg[i].x, dmg[i].y, dmg[i].w,
+                dmg[i].h, dmg[i].x, dmg[i].y);
+  }
+  fulldamage = 0;
+  ndmg = 0;
   XSetForeground(xw.dpy, dc.gc,
                  dc.col[IS_SET(MODE_REVERSE) ? defaultfg : defaultbg].pixel);
 }
@@ -2369,6 +2495,7 @@ xximspot(int x, int y) {
 
 void
 expose(XEvent *ev) {
+  xdamageall();
   redraw();
 }
 
@@ -2387,15 +2514,17 @@ unmap(XEvent *ev) {
 void
 xsetpointermotion(int set) {
   MODBIT(xw.attrs.event_mask, set, PointerMotionMask);
-  XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask, &xw.attrs);
+  XChangeWindowAttributes(xw.dpy, xw.top, CWEventMask, &xw.attrs);
 }
 
 void
 xsetmode(int set, unsigned int flags) {
   int mode = win.mode;
   MODBIT(win.mode, set, flags);
-  if ((win.mode & MODE_REVERSE) != (mode & MODE_REVERSE))
+  if ((win.mode & MODE_REVERSE) != (mode & MODE_REVERSE)) {
+    xdamageall();
     redraw();
+  }
 }
 
 int
@@ -2410,11 +2539,11 @@ void
 xseturgency(int add) {
   XWMHints *h;
 
-  if (!(h = XGetWMHints(xw.dpy, xw.win)))
+  if (!(h = XGetWMHints(xw.dpy, xw.top)))
     return;
 
   MODBIT(h->flags, add, XUrgencyHint);
-  XSetWMHints(xw.dpy, xw.win, h);
+  XSetWMHints(xw.dpy, xw.top, h);
   XFree(h);
 }
 
