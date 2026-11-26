@@ -58,7 +58,9 @@ Ctrl/Alt-arrow keysyms, geometry 80x-2) are not needed.
 * `secondaryWheel` (not supported by the installed urxvt) works: on the
   alternate screen the wheel sends cursor keys instead of showing the
   scrollback of the primary screen.
-* Faint, strike-through and invisible text work (urxvt ignores them).
+* Faint and strike-through text work (urxvt ignores them). Concealed text
+  (SGR 8) is ignored like in urxvt: e.g. gotop sends it when it means
+  reverse video.
 * Fonts missing a glyph fall back to fontconfig, not urxvt's fallback
   list of core X fonts.
 * No ISO 14755 mode (the "KEYCAP PICTURE INSERT MODE" overlay on
