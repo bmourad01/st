@@ -6,21 +6,12 @@ things that were only workarounds for urxvt quirks.
 
 ## Configuration
 
-`config.def.h` holds the defaults (they mirror `~/.Xresources`). At startup
-st reads the X resource database like urxvt does, so `URxvt.*` resources
-apply. `st.*` resources override the `URxvt.*` ones for st only.
-
-Supported resources: `font` (urxvt font list, e.g.
-`xft:Consolas:pixelsize=11, xft:symbola:size=11`), `letterSpace`,
-`lineSpace`, `internalBorder`, `geometry`, `saveLines`, `depth`,
-`background` (with `[alpha]`), `foreground`, `cursorColor`,
-`cursorColor2`, `color0`..`color15`, `secondaryScreen`, `secondaryScroll`,
-`secondaryWheel`, `scrollTtyOutput`, `scrollTtyKeypress`,
-`scrollWithBuffer`, `mouseWheelScrollPage`, `pastableTabs`, `cutchars`,
-`multiClickTime`, `modifier`, `urgentOnBell`, `visualBell`,
-`cursorUnderline`, `perl-ext-common`, `perl-ext`, `url-launcher`,
-`matcher.button`, `matcher.launcher`, `keyboard-select.clipboard`,
-`resize-font.step`, `searchable-scrollback` and `keysym.*`.
+Like any st: edit `config.h` (created from `config.def.h`) and recompile.
+X resources are not read; `config.def.h` holds the values of the old
+`~/.Xresources` (font list, colours, background opacity, scrollback size,
+extensions, URL launcher, key bindings in urxvt keysym syntax, ...).
+The urxvt specific workarounds of `~/.Xresources` (termName, the swapped
+Ctrl/Alt-arrow keysyms, geometry 80x-2) are not needed.
 
 ## What is like urxvt
 
@@ -48,17 +39,14 @@ Supported resources: `font` (urxvt font list, e.g.
   `resize-font` (C-minus, C-plus, C-equal, C-question),
   `confirm-paste`, `readline` (Shift-click moves the cursor) and
   `selection`.
-* Keysym bindings use urxvt's syntax and matching (modifiers of a binding
-  only need to be a subset of the pressed ones).
+* Key bindings in `config.h` use urxvt's keysym syntax and matching
+  (modifiers of a binding only need to be a subset of the pressed ones).
 * Mouse modes 1005 and 1015, 1010/1011 (the encodings only).
 
 ## What is deliberately different
 
 * `TERM=st-256color` and st's (xterm style) key sequences instead of
-  urxvt's. The `URxvt.keysym.Control-Left` etc. string remaps only existed
-  to make urxvt send xterm-like sequences (`.zshrc` handles the rest), so
-  only `URxvt.keysym.*` bindings to extension actions are used.
-  `st.keysym.*` resources are used as they are.
+  urxvt's, so Ctrl/Alt-arrows need no remapping.
 * On resize, st doesn't anchor the screen at the bottom (urxvt pushes the
   prompt down when the window grows, which is what `geometry: 80x-2` worked
   around). Blank lines below the cursor are dropped instead, and the

@@ -1,28 +1,22 @@
 /* See LICENSE file for copyright and license details. */
 
 /*
- * This st behaves like rxvt-unicode. Every value below is the default for
- * the corresponding urxvt resource, and is overridden at startup by the
- * X resources (URxvt.<name>, or st.<name> to override only st), exactly
- * like urxvt reads them.  The defaults mirror ~/.Xresources so that st
- * looks the same even when the resource database isn't loaded.
+ * This st carries the look and some features of an rxvt-unicode setup
+ * (see URXVT.md). Configure it here and recompile, X resources are not
+ * read.
  */
-
-/* X resource name and class */
-static char *resname = "urxvt";
-static char *resclass = "URxvt";
 
 /*
  * appearance
  *
- * URxvt.font: a comma separated urxvt font list, the first font defines
+ * font: a comma separated urxvt style font list, the first font defines
  * the cell size, the others are tried (shrunk to the cell height) for
  * characters missing in the first one, before fontconfig fallback.
  */
 static char *font = "xft:Consolas:pixelsize=11, xft:symbola:size=11";
-static int letterspace = 0;   /* URxvt.letterSpace */
-static int linespace = 0;     /* URxvt.lineSpace */
-static int borderpx = 2;      /* URxvt.internalBorder */
+static int letterspace = 0;
+static int linespace = 0;
+static int borderpx = 2;
 
 /*
  * What program is execed by st depends of these precedence rules:
@@ -41,13 +35,11 @@ char *stty_args = "stty raw pass8 nl -echo -iexten -cstopb 38400";
 /* identification sequence returned in DA and DECID */
 char *vtiden = "\033[?6c";
 
-/* URxvt.cutchars: delimiters for double click word selection */
+/* delimiters for double click word selection (urxvt cutchars) */
 char *cutchars = "\"&'()*,;<=>?@[\\]^`{|}";
 
-/* URxvt.multiClickTime (ms) */
+/* time between clicks of a multi click selection (ms) */
 static unsigned int multiclicktime = 500;
-
-/* URxvt.secondaryScreen */
 int allowaltscreen = 1;
 
 /* allow certain non-interactive (insecure) window operations such as:
@@ -76,10 +68,10 @@ static unsigned int cursorthickness = 2;
 
 /* bell: XBell volume (urxvt uses 0, the base volume) */
 static int bellvolume = 0;
-static int urgentonbell = 0;  /* URxvt.urgentOnBell */
-static int visualbell = 0;    /* URxvt.visualBell */
+static int urgentonbell = 0;
+static int visualbell = 0;
 
-/* TERM: URxvt.termName (rxvt-256color) is not used, st is not rxvt */
+/* default TERM value */
 char *termname = "st-256color";
 
 /*
@@ -99,20 +91,20 @@ char *termname = "st-256color";
  */
 unsigned int tabspaces = 8; /* must be > 0 */
 
-/* URxvt.pastableTabs: tabs are kept in the selection */
+/* tabs are kept in the selection (urxvt pastableTabs) */
 int pastabletabs = 1;
 
 /* scrollback */
-int savelines = 12000;       /* URxvt.saveLines */
-int scrollttyoutput = 1;     /* URxvt.scrollTtyOutput */
-int scrollttykeypress = 0;   /* URxvt.scrollTtyKeypress */
-int scrollwithbuffer = 0;    /* URxvt.scrollWithBuffer */
-int secondaryscroll = 0;     /* URxvt.secondaryScroll */
-static int mousewheelscrollpage = 0; /* URxvt.mouseWheelScrollPage */
+int savelines = 12000;
+int scrollttyoutput = 1;
+int scrollttykeypress = 0;
+int scrollwithbuffer = 0;
+int secondaryscroll = 0;
+static int mousewheelscrollpage = 0;
 
-/* URxvt.depth: 32 enables the [alpha] of the background */
+/* 32 bit visual for the background alpha (0 for the default visual) */
 static int depth = 32;
-/* background alpha, URxvt.background: [87]#000000 */
+/* background opacity */
 static float bgalpha = 0.87;
 
 /* Terminal colors (16 first used in escape sequence) */
@@ -157,7 +149,7 @@ static unsigned int defaultrcs = 257;
 /* cursorColor2, the text under the block cursor (urxvt: background) */
 static unsigned int cursorcolor2 = 259;
 
-/* urxvt overlays: black on yellow */
+/* overlays of the extensions: black on yellow, like urxvt */
 unsigned int overlayfg = 0;
 unsigned int overlaybg = 11; /* urxvt shows the bright yellow */
 
@@ -171,8 +163,7 @@ unsigned int overlaybg = 11; /* urxvt shows the bright yellow */
 static unsigned int cursorshape = 2;
 
 /*
- * Default columns and rows numbers (URxvt.geometry; invalid sizes like
- * the "-2" in 80x-2 are ignored)
+ * Default columns and rows numbers
  */
 static unsigned int cols = 80;
 static unsigned int rows = 24;
@@ -191,39 +182,34 @@ static unsigned int mousebg = 259;
  */
 static unsigned int defaultattr = 11;
 
-/* URxvt.modifier: which modifier is Meta (NULL: Meta, then Alt) */
+/* which modifier is Meta: "mod1".."mod5", "alt", "meta", ... (NULL: Meta, then Alt) */
 static char *modifier = NULL;
 
 /*
- * URxvt.secondaryWheel: on the alternate screen (without mouse reporting)
- * the mouse wheel sends cursor up/down keys instead of scrolling
+ * on the alternate screen (without mouse reporting) the mouse wheel sends
+ * cursor up/down keys (urxvt secondaryWheel)
  */
 static int secondarywheel = 1;
 
 /*
- * perl extensions (URxvt.perl-ext-common), "default" is: selection,
- * option-popup, selection-popup, readline, searchable-scrollback and
- * confirm-paste. option-popup and selection-popup are not implemented.
+ * urxvt (perl) extensions, like URxvt.perl-ext-common. "default" is:
+ * selection, readline, searchable-scrollback and confirm-paste. Others:
+ * matcher, resize-font, keyboard-select. "-name" removes one.
  */
 static char *perlext = "default,matcher,resize-font,keyboard-select";
 
-/* URxvt.url-launcher and URxvt.matcher.button */
+/* matcher: program that opens URLs, and the button ([CSM]*number) */
 char *urllauncher = "/usr/bin/xdg-open";
 static char *matcherbuttonres = "1";
-
-/* URxvt.keyboard-select.clipboard */
 int kbdselectclipboard = 0;
-
-/* URxvt.resize-font.step */
 static int fontstep = 2;
 
 /*
- * Key bindings in urxvt keysym syntax (modifiers only need to be a subset
- * of the ones pressed, like in urxvt). URxvt.keysym.* resources are only
- * used for extension actions ("perl:..." or "extension:action"): the plain
- * string remaps in ~/.Xresources only exist to work around urxvt's own key
- * sequences, st sends xterm style sequences by itself. st.keysym.* resources
- * are used as they are.
+ * Key bindings in urxvt keysym syntax, e.g. "C-M-x" (modifiers only need to
+ * be a subset of the ones pressed, like in urxvt). Actions: a string to
+ * send, "string:...", "command:..." (as if from the tty), "perl:ext:arg" or
+ * "ext:arg" (keyboard-select:activate, searchable-scrollback:start,
+ * resize-font:bigger, selection:rot13, matcher:last, ...).
  */
 static const char *keysyms[][2] = {
 	{ "M-Escape",      "perl:keyboard-select:activate" },
