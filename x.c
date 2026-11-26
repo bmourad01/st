@@ -18,7 +18,6 @@
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
 #include <X11/XKBlib.h>
-#include <X11/Xresource.h>
 
 char *argv0;
 #include "arg.h"
@@ -1758,7 +1757,7 @@ xinit(int cols, int rows)
 	if (!(opt_embed && (parent = strtol(opt_embed, NULL, 0))))
 		parent = root;
 
-	/* URxvt.depth: 32 gives a visual with an alpha channel */
+	/* depth 32 gives a visual with an alpha channel */
 	if (depth > 0 && XMatchVisualInfo(xw.dpy, xw.scr, depth, TrueColor, &vis)) {
 		xw.vis = vis.visual;
 		xw.depth = vis.depth;
@@ -2579,7 +2578,7 @@ match(uint mask, uint state)
 }
 
 /* ------------------------------------------------------------------ */
-/* urxvt keysym resources (URxvt.keysym.*)                              */
+/* key bindings in urxvt keysym syntax                                 */
 /* ------------------------------------------------------------------ */
 
 #define UK_META      0x0100
@@ -3090,7 +3089,7 @@ usage(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* X resources, read like urxvt does                                    */
+/* configuration                                                        */
 /* ------------------------------------------------------------------ */
 
 /* derived from the perl extension list */
@@ -3098,70 +3097,7 @@ int selectionext, matcherenabled, confirmpasteext, readlineext;
 int matcherbutton = 2;
 uint matchermask, matcherstate;
 
-static XrmDatabase xrdb;
-
-static char *
-xres(const char *name)
-{
-	char n[256], c[256], *type;
-	XrmValue v;
-
-	if (!xrdb)
-		return NULL;
-	/* st.<name> wins over URxvt.<name> */
-	snprintf(n, sizeof(n), "st.%s", name);
-	snprintf(c, sizeof(c), "St.%s", name);
-	if (XrmGetResource(xrdb, n, c, &type, &v) && v.addr)
-		return v.addr;
-	snprintf(n, sizeof(n), "%s.%s", opt_name ? opt_name : resname, name);
-	snprintf(c, sizeof(c), "%s.%s", opt_class ? opt_class : resclass, name);
-	if (XrmGetResource(xrdb, n, c, &type, &v) && v.addr)
-		return v.addr;
-	return NULL;
-}
-
-static int
-xresbool(const char *name, int *dst)
-{
-	char *v = xres(name);
-
-	if (!v)
-		return 0;
-	*dst = !strcasecmp(v, "true") || !strcasecmp(v, "yes") ||
-	       !strcasecmp(v, "on") || !strcmp(v, "1");
-	return 1;
-}
-
-static int
-xresint(const char *name, int *dst)
-{
-	char *v = xres(name);
-
-	if (!v)
-		return 0;
-	*dst = strtol(v, NULL, 0);
-	return 1;
-}
-
-static void
-xresstr(const char *name, char **dst)
-{
-	char *v = xres(name);
-
-	if (v)
-		*dst = v;
-}
-
-static void
-xrescolor(const char *name, int idx)
-{
-	char *v = xres(name);
-
-	if (v)
-		colorname[idx] = v;
-}
-
-/* URxvt.geometry, invalid sizes are ignored */
+/* -g geometry */
 static void
 parsegeometry(const char *s)
 {
@@ -3179,31 +3115,7 @@ parsegeometry(const char *s)
 		rows = h;
 }
 
-static int
-keysymresources(XrmDatabase *db, XrmBindingList b, XrmQuarkList q,
-                XrmRepresentation *type, XrmValue *v, XPointer closure)
-{
-	int i, onlyactions = closure != NULL;
-	char *colon;
-
-	/* <prefix> keysym <spec> */
-	for (i = 0; q[i] != NULLQUARK; i++) {
-		if (!strcmp(XrmQuarkToString(q[i]), "keysym") &&
-		    q[i + 1] != NULLQUARK && q[i + 2] == NULLQUARK) {
-			/* urxvt's plain string remaps work around urxvt */
-			colon = strchr(v->addr, ':');
-			if (onlyactions && (!colon || !strncmp(v->addr, "string:", 7) ||
-			    !strncmp(v->addr, "command:", 8) ||
-			    !strncmp(v->addr, "builtin", 7)))
-				break;
-			ukbind(XrmQuarkToString(q[i + 1]), v->addr);
-			break;
-		}
-	}
-	return False;
-}
-
-/* rxvt_term::init_resources: the perl-ext-common/perl-ext lists */
+/* the urxvt perl extension list (config.h: perlext) */
 static void
 parseperlext(const char *list)
 {
@@ -3263,113 +3175,30 @@ parseperlext(const char *list)
 	free(s);
 }
 
+/* key bindings and extensions from config.h */
 static void
-xloadresources(void)
+xinitconfig(void)
 {
-	char *rm, *v, *e, *ext1 = NULL, *ext2 = NULL, *mb, name[32];
+	static const char *rf[][2] = {
+		{ "smaller", "C-minus" }, { "bigger", "C-plus" },
+		{ "reset", "C-equal" }, { "show", "C-question" },
+	};
+	char act[64], *v;
 	int i;
 
-	XrmInitialize();
-	if ((rm = XResourceManagerString(xw.dpy)))
-		xrdb = XrmGetStringDatabase(rm);
-
-	if ((v = xres("geometry")))
-		parsegeometry(v);
-	xresstr("font", &font);
-	xresint("letterSpace", &letterspace);
-	xresint("lineSpace", &linespace);
-	xresint("internalBorder", &borderpx);
-	xresint("saveLines", &savelines);
-	xresint("depth", &depth);
-	xresstr("termName", &termname);
-	xresbool("secondaryScreen", &allowaltscreen);
-	xresbool("secondaryScroll", &secondaryscroll);
-	xresbool("scrollTtyOutput", &scrollttyoutput);
-	xresbool("scrollTtyKeypress", &scrollttykeypress);
-	xresbool("scrollWithBuffer", &scrollwithbuffer);
-	xresbool("mouseWheelScrollPage", &mousewheelscrollpage);
-	xresbool("pastableTabs", &pastabletabs);
-	xresbool("urgentOnBell", &urgentonbell);
-	xresbool("visualBell", &visualbell);
-	xresstr("cutchars", &cutchars);
-	if (xresint("multiClickTime", &i))
-		multiclicktime = i;
-	xresstr("modifier", &modifier);
-	xresbool("secondaryWheel", &secondarywheel);
-	if (xresbool("cursorUnderline", &i) && i)
-		cursorshape = 4;
-
-	/* colours, "[alpha]colour" for the background */
-	for (i = 0; i < 16; i++) {
-		snprintf(name, sizeof(name), "color%d", i);
-		xrescolor(name, i);
-	}
-	xrescolor("foreground", defaultfg);
-	xrescolor("cursorColor", defaultcs);
-	if ((v = xres("background"))) {
-		if (*v == '[' && (e = strchr(v, ']'))) {
-			bgalpha = strtod(v + 1, NULL) / 100.0;
-			LIMIT(bgalpha, 0.0, 1.0);
-			v = e + 1;
-		} else {
-			bgalpha = 1.0;
-		}
-		colorname[defaultbg] = v;
-	}
-	if ((v = xres("cursorColor2"))) {
-		colorname[257] = v;
-		cursorcolor2 = 257;
-	}
-
-	/* extensions and their resources */
-	xresstr("url-launcher", &urllauncher);
-	xresstr("matcher.launcher", &urllauncher);
-	xresbool("keyboard-select.clipboard", &kbdselectclipboard);
-	xresint("resize-font.step", &fontstep);
-
-	/* key bindings: config.h, then URxvt.keysym.* */
 	for (i = 0; i < LEN(keysyms); i++)
 		ukbind(keysyms[i][0], keysyms[i][1]);
-	if (xrdb) {
-		XrmName names[3];
-		XrmClass classes[3];
 
-		names[0] = XrmStringToQuark(resname);
-		classes[0] = XrmStringToQuark(resclass);
-		names[1] = classes[1] = NULLQUARK;
-		XrmEnumerateDatabase(xrdb, names, classes, XrmEnumAllLevels,
-		                     keysymresources, (XPointer)1);
-		names[0] = XrmStringToQuark("st");
-		classes[0] = XrmStringToQuark("St");
-		XrmEnumerateDatabase(xrdb, names, classes, XrmEnumAllLevels,
-		                     keysymresources, NULL);
-	}
-
-	ext1 = xres("perl-ext-common");
-	ext2 = xres("perl-ext");
-	if (!ext1 && !ext2)
-		ext1 = perlext;
-	parseperlext(ext1);
-	parseperlext(ext2);
+	parseperlext(perlext);
 
 	/* default bindings of the extensions */
-	if (extenabled(EXT_SEARCHABLE)) {
-		v = xres("searchable-scrollback");
-		ukbind(v ? v : "M-s", "searchable-scrollback:start");
-	}
+	if (extenabled(EXT_SEARCHABLE) && !ukbound("M-s"))
+		ukbind("M-s", "searchable-scrollback:start");
 	if (extenabled(EXT_RESIZEFONT)) {
-		static const char *rf[][2] = {
-			{ "smaller", "C-minus" }, { "bigger", "C-plus" },
-			{ "reset", "C-equal" }, { "show", "C-question" },
-		};
-		char act[64], res[64];
-
 		for (i = 0; i < LEN(rf); i++) {
-			snprintf(res, sizeof(res), "resize-font.%s", rf[i][0]);
 			snprintf(act, sizeof(act), "resize-font:%s", rf[i][0]);
-			v = xres(res);
-			if (!ukbound(v ? v : rf[i][1]))
-				ukbind(v ? v : rf[i][1], act);
+			if (!ukbound(rf[i][1]))
+				ukbind(rf[i][1], act);
 		}
 	}
 
@@ -3378,13 +3207,10 @@ xloadresources(void)
 	confirmpasteext = extenabled(EXT_CONFIRMPASTE);
 	matcherenabled = extenabled(EXT_MATCHER);
 
-	/* URxvt.matcher.button: [CSM]*<number> */
-	mb = xres("matcher.button");
-	if (!mb)
-		mb = matcherbuttonres;
+	/* matcher button: [CSM]*<number> */
 	matcherbutton = 2;
 	matcherstate = 0;
-	for (v = mb; v && *v; v++) {
+	for (v = matcherbuttonres; v && *v; v++) {
 		if (isdigit((uchar)*v))
 			matcherbutton = *v - '0';
 		else if (*v == 'C')
@@ -3482,7 +3308,7 @@ run:
 
 	if (!(xw.dpy = XOpenDisplay(NULL)))
 		die("can't open display\n");
-	xloadresources();
+	xinitconfig();
 	if (opt_geometry)
 		parsegeometry(opt_geometry);
 
