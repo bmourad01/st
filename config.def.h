@@ -109,33 +109,33 @@ static float bgalpha = 0.87;
 
 /* Terminal colors (16 first used in escape sequence) */
 static const char *colorname[] = {
-	/* 8 normal colors */
-	"#282a2e",
-	"#a54242",
-	"#8c9440",
-	"#de935f",
-	"#5f819d",
-	"#85678f",
-	"#5e8d87",
-	"#707880",
+  /* 8 normal colors */
+  "#282a2e",
+  "#a54242",
+  "#8c9440",
+  "#de935f",
+  "#5f819d",
+  "#85678f",
+  "#5e8d87",
+  "#707880",
 
-	/* 8 bright colors */
-	"#373b41",
-	"#cc6666",
-	"#b5bd68",
-	"#f0c674",
-	"#81a2be",
-	"#b294bb",
-	"#8abeb7",
-	"#c5c8c6",
+  /* 8 bright colors */
+  "#373b41",
+  "#cc6666",
+  "#b5bd68",
+  "#f0c674",
+  "#81a2be",
+  "#b294bb",
+  "#8abeb7",
+  "#c5c8c6",
 
-	[255] = 0,
+  [255] = 0,
 
-	/* more colors can be added after 255 to use with DefaultXX */
-	"#c5c8c6", /* 256: cursorColor */
-	"#555555", /* 257: unused */
-	"#c5c8c6", /* 258: foreground */
-	"#000000", /* 259: background */
+  /* more colors can be added after 255 to use with DefaultXX */
+  "#c5c8c6", /* 256: cursorColor */
+  "#555555", /* 257: unused */
+  "#c5c8c6", /* 258: foreground */
+  "#000000", /* 259: background */
 };
 
 /*
@@ -182,7 +182,8 @@ static unsigned int mousebg = 259;
  */
 static unsigned int defaultattr = 11;
 
-/* which modifier is Meta: "mod1".."mod5", "alt", "meta", ... (NULL: Meta, then Alt) */
+/* which modifier is Meta: "mod1".."mod5", "alt", "meta", ... (NULL: Meta, then
+ * Alt) */
 static char *modifier = NULL;
 
 /*
@@ -203,6 +204,8 @@ char *urllauncher = "/usr/bin/xdg-open";
 static char *matcherbuttonres = "1";
 int kbdselectclipboard = 0;
 static int fontstep = 2;
+
+// clang-format off
 
 /*
  * Key bindings in urxvt keysym syntax, e.g. "C-M-x" (modifiers only need to
@@ -472,8 +475,10 @@ static Key key[] = {
 	{ XK_F35,           XK_NO_MOD,      "\033[23;5~",    0,    0},
 };
 
+// clang-format on
+
 /*
  * State bits to ignore when matching key or button events.  By default,
  * numlock (Mod2Mask) and keyboard layout (XK_SWITCH_MOD) are ignored.
  */
-static uint ignoremod = Mod2Mask|XK_SWITCH_MOD;
+static uint ignoremod = Mod2Mask | XK_SWITCH_MOD;
