@@ -1,0 +1,40 @@
+BasedOnStyle: LLVM
+IndentWidth: 2
+ContinuationIndentWidth: 2
+UseTab: Never
+TabWidth: 2
+
+# Function definitions like:
+# static int
+# name(...)
+# {
+BraceWrapping:
+  AfterFunction: true
+  AfterStruct: true
+  AfterClass: true
+  AfterNamespace: true
+  AfterExternBlock: true
+  BeforeCatch: false
+  BeforeElse: false
+
+# K&R control-flow braces (same-line)
+BreakBeforeBraces: Attach
+
+# Spacing rules
+SpaceBeforeParens: ControlStatements
+SpaceAfterCStyleCast: false
+SpaceBeforeCpp11BracedList: false
+SpaceBeforeAssignmentOperators: true
+
+# Pointer alignment
+PointerAlignment: Right
+
+# Do not wrap long lines unless needed
+ColumnLimit: 80
+
+# Do not cram short functions onto one line
+AllowShortFunctionsOnASingleLine: None
+
+# Keep return type on its own line if desired
+AlwaysBreakAfterDefinitionReturnType: true
+AlwaysBreakAfterReturnType: None
