@@ -1796,7 +1796,11 @@ tsetattr(const int *attr, int l) {
       term.c.attr.mode |= ATTR_REVERSE;
       break;
     case 8:
-      term.c.attr.mode |= ATTR_INVISIBLE;
+      /*
+       * Concealed text is ignored, like in urxvt: some programs (e.g.
+       * gotop, termui/termbox with mismatched attributes) send it when
+       * they mean reverse video, and hide their selection.
+       */
       break;
     case 9:
       term.c.attr.mode |= ATTR_STRUCK;
