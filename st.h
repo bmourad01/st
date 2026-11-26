@@ -33,6 +33,8 @@ enum glyph_attribute {
 	ATTR_WRAP       = 1 << 8,
 	ATTR_WIDE       = 1 << 9,
 	ATTR_WDUMMY     = 1 << 10,
+	ATTR_SET        = 1 << 11, /* cell was written to (urxvt line_t::l) */
+	ATTR_TABPAD     = 1 << 12, /* padding of a stored tab character */
 	ATTR_BOLD_FAINT = ATTR_BOLD | ATTR_FAINT,
 };
 
@@ -100,10 +102,44 @@ void resettitle(void);
 
 void selclear(void);
 void selinit(void);
-void selstart(int, int, int);
-void selextend(int, int, int, int);
+int selclick(int, int, int, int);
+void selextend(int, int, int);
+void selrotate(int, int);
+int selmakeready(void);
 int selected(int, int);
 char *getsel(void);
+int tlinelen(int);
+int tlinewrapped(int);
+
+/* scrollback */
+void kscrollup(const Arg *);
+void kscrolldown(const Arg *);
+int kscroll(int);
+void kscrollto(int);
+int tscrolloffset(void);
+int thistlen(void);
+int tisaltscreen(void);
+int tisrows(void);
+int tiscrlf(void);
+int tiscols(void);
+void twriteinput(const char *, size_t);
+void selsetrect(int);
+void selhide(void);
+int matcherpending(void);
+void matcheraction(const char *);
+void ttypaste(const char *, size_t);
+
+/* urxvt extensions (ext.c) */
+int extkeypress(unsigned long, uint, const char *, int);
+int extttywrite(const char *, size_t);
+int extactive(void);
+int confirmpaste(const char *, size_t);
+int matcherpress(int, uint, int, int);
+int matcherrelease(int, uint, int, int);
+int readlineclick(int, int);
+void searchstart(const Arg *);
+void kbdselect(const Arg *);
+void fontoverlay(const char *const *, const char *const *, int);
 
 size_t utf8encode(Rune, char *);
 
@@ -124,3 +160,24 @@ extern unsigned int tabspaces;
 extern unsigned int defaultfg;
 extern unsigned int defaultbg;
 extern unsigned int defaultcs;
+extern int ttysuspended;
+
+/* urxvt resources */
+extern int savelines;
+extern int scrollttyoutput;
+extern int scrollttykeypress;
+extern int scrollwithbuffer;
+extern int secondaryscroll;
+extern int pastabletabs;
+extern char *cutchars;
+extern unsigned int overlayfg;
+extern unsigned int overlaybg;
+extern int selectionext;
+extern int matcherenabled;
+extern int matcherbutton;
+extern uint matchermask;
+extern uint matcherstate;
+extern char *urllauncher;
+extern int confirmpasteext;
+extern int readlineext;
+extern int kbdselectclipboard;
