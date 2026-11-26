@@ -17,8 +17,13 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#include <X11/X.h>
+#include <X11/keysym.h>
+
 #include "st.h"
 #include "win.h"
+
+#define IS_SET_WIN(flag)	((xgetmode() & (flag)) != 0)
 
 #if   defined(__linux)
  #include <pty.h>
@@ -42,6 +47,15 @@
 #define ISCONTROLC1(c)		(BETWEEN(c, 0x80, 0x9f))
 #define ISCONTROL(c)		(ISCONTROLC0(c) || ISCONTROLC1(c))
 #define ISDELIM(u)		(u && wcschr(worddelimiters, u))
+
+/* history line n (1 = newest) */
+#define HLINE(n)		(term.hist[(term.histi - (n) + 1 + 2 * term.histsize) \
+				% term.histsize])
+/* line at absolute row y: y < 0 are history lines, y >= 0 screen lines */
+#define TLINE(y)		((y) < 0 ? HLINE(-(y)) : term.line[(y)])
+/* line at view (displayed) row y */
+#define VLINE(y)		TLINE((y) - term.scr)
+#define LIMIT_RET(x, a, b)	((x) < (a) ? (a) : (x) > (b) ? (b) : (x))
 
 enum term_mode {
 	MODE_WRAP        = 1 << 0,
@@ -91,22 +105,24 @@ typedef struct {
 	char state;
 } TCursor;
 
-typedef struct {
-	int mode;
-	int type;
-	int snap;
-	/*
-	 * Selection variables:
-	 * nb – normalized coordinates of the beginning of the selection
-	 * ne – normalized coordinates of the end of the selection
-	 * ob – original coordinates of the beginning of the selection
-	 * oe – original coordinates of the end of the selection
-	 */
-	struct {
-		int x, y;
-	} nb, ne, ob, oe;
+enum selection_op {
+	SELECTION_CLEAR = 0, /* nothing selected */
+	SELECTION_INIT,      /* marked a point */
+	SELECTION_BEGIN,     /* started a selection */
+	SELECTION_CONT,      /* continued selection */
+	SELECTION_DONE       /* selection put in CUT_BUFFER0 */
+};
 
-	int alt;
+typedef struct {
+	int row, col;
+} SelPos;
+
+typedef struct {
+	int op;       /* enum selection_op */
+	int clicks;   /* number of clicks */
+	int rect;     /* rectangular selection */
+	int screen;   /* screen the selection was made on */
+	SelPos beg, end, mark; /* end is exclusive */
 } Selection;
 
 /* Internal representation of the screen */
@@ -115,6 +131,11 @@ typedef struct {
 	int col;      /* nb col */
 	Line *line;   /* screen */
 	Line *alt;    /* alternate screen */
+	Line *hist;   /* scrollback ring buffer (shared by both screens) */
+	int histsize; /* capacity of hist */
+	int histn;    /* number of lines stored in hist */
+	int histi;    /* index of the newest line in hist */
+	int scr;      /* view offset: lines scrolled back into hist */
 	int *dirty;   /* dirtyness of lines */
 	TCursor c;    /* cursor */
 	int ocx;      /* old cursor col */
@@ -178,11 +199,16 @@ static void tdeletechar(int);
 static void tdeleteline(int);
 static void tinsertblank(int);
 static void tinsertblankline(int);
-static int tlinelen(int);
 static void tmoveto(int, int);
 static void tmoveato(int, int);
 static void tnewline(int);
 static void tputtab(int);
+static void tputtabht(int, int);
+static void tuntab(Line, int);
+void tsetextshift(int);
+void textreset(void);
+void extdecorate(Line, int);
+int extcursor(int *, int *);
 static void tputc(Rune);
 static void treset(void);
 static void tscrollup(int, int);
@@ -204,9 +230,14 @@ static void tstrsequence(uchar);
 
 static void drawregion(int, int, int, int);
 
-static void selnormalize(void);
-static void selscroll(int, int);
-static void selsnap(int *, int *, int);
+static void selscroll(int, int, int);
+static void selshift(int, int, int);
+static void selclearspan(void);
+static void selcheck(void);
+static int selpatternextend(void);
+static void histpush(Line *);
+static void tzeroscroll(void);
+static void tclearline(Line, int, int, Glyph);
 
 static size_t utf8decode(const char *, Rune *, size_t);
 static Rune utf8decodebyte(char, size_t *);
@@ -224,6 +255,7 @@ static Selection sel;
 static CSIEscape csiescseq;
 static STREscape strescseq;
 static int iofd = 1;
+int ttysuspended; /* don't read from the tty (pty_ev_events (EV_NONE)) */
 static int cmdfd;
 static pid_t pid;
 
@@ -396,254 +428,496 @@ base64dec(const char *src)
 	return result;
 }
 
+/*
+ * Selection, ported from rxvt-unicode (screen.C) so that clicking, dragging,
+ * extending and copying behave exactly like urxvt. All rows are absolute:
+ * negative rows are scrollback lines, 0..term.row-1 are screen lines.
+ */
+#define ROWCOL_IS_AFTER(X, Y)	((X).row > (Y).row || \
+				((X).row == (Y).row && (X).col > (Y).col))
+#define ROWCOL_IS_BEFORE(X, Y)	((X).row < (Y).row || \
+				((X).row == (Y).row && (X).col < (Y).col))
+#define NOCHAR(g)		((g).mode & (ATTR_WDUMMY|ATTR_TABPAD))
+
 void
 selinit(void)
 {
-	sel.mode = SEL_IDLE;
-	sel.snap = 0;
-	sel.ob.x = -1;
+	memset(&sel, 0, sizeof(sel));
+	sel.op = SELECTION_CLEAR;
 }
 
+/* urxvt's line_t::l: number of used columns of a line */
 int
 tlinelen(int y)
 {
 	int i = term.col;
+	Line line;
 
-	if (term.line[y][i - 1].mode & ATTR_WRAP)
+	if (y < -term.histn || y >= term.row)
+		return 0;
+	line = TLINE(y);
+	if (line[i - 1].mode & ATTR_WRAP)
 		return i;
-
-	while (i > 0 && term.line[y][i - 1].u == ' ')
+	while (i > 0 && !(line[i - 1].mode & (ATTR_SET|ATTR_WDUMMY|ATTR_TABPAD)))
 		--i;
-
 	return i;
 }
 
-void
-selstart(int col, int row, int snap)
-{
-	selclear();
-	sel.mode = SEL_EMPTY;
-	sel.type = SEL_REGULAR;
-	sel.alt = IS_SET(MODE_ALTSCREEN);
-	sel.snap = snap;
-	sel.oe.x = sel.ob.x = col;
-	sel.oe.y = sel.ob.y = row;
-	selnormalize();
-
-	if (sel.snap != 0)
-		sel.mode = SEL_READY;
-	tsetdirt(sel.nb.y, sel.ne.y);
-}
-
-void
-selextend(int col, int row, int type, int done)
-{
-	int oldey, oldex, oldsby, oldsey, oldtype;
-
-	if (sel.mode == SEL_IDLE)
-		return;
-	if (done && sel.mode == SEL_EMPTY) {
-		selclear();
-		return;
-	}
-
-	oldey = sel.oe.y;
-	oldex = sel.oe.x;
-	oldsby = sel.nb.y;
-	oldsey = sel.ne.y;
-	oldtype = sel.type;
-
-	sel.oe.x = col;
-	sel.oe.y = row;
-	selnormalize();
-	sel.type = type;
-
-	if (oldey != sel.oe.y || oldex != sel.oe.x || oldtype != sel.type || sel.mode == SEL_EMPTY)
-		tsetdirt(MIN(sel.nb.y, oldsby), MAX(sel.ne.y, oldsey));
-
-	sel.mode = done ? SEL_IDLE : SEL_READY;
-}
-
-void
-selnormalize(void)
-{
-	int i;
-
-	if (sel.type == SEL_REGULAR && sel.ob.y != sel.oe.y) {
-		sel.nb.x = sel.ob.y < sel.oe.y ? sel.ob.x : sel.oe.x;
-		sel.ne.x = sel.ob.y < sel.oe.y ? sel.oe.x : sel.ob.x;
-	} else {
-		sel.nb.x = MIN(sel.ob.x, sel.oe.x);
-		sel.ne.x = MAX(sel.ob.x, sel.oe.x);
-	}
-	sel.nb.y = MIN(sel.ob.y, sel.oe.y);
-	sel.ne.y = MAX(sel.ob.y, sel.oe.y);
-
-	selsnap(&sel.nb.x, &sel.nb.y, -1);
-	selsnap(&sel.ne.x, &sel.ne.y, +1);
-
-	/* expand selection over line breaks */
-	if (sel.type == SEL_RECTANGULAR)
-		return;
-	i = tlinelen(sel.nb.y);
-	if (i < sel.nb.x)
-		sel.nb.x = i;
-	if (tlinelen(sel.ne.y) <= sel.ne.x)
-		sel.ne.x = term.col - 1;
-}
-
+/* urxvt's line_t::is_longer: line continues on the next row */
 int
-selected(int x, int y)
+tlinewrapped(int y)
 {
-	if (sel.mode == SEL_EMPTY || sel.ob.x == -1 ||
-			sel.alt != IS_SET(MODE_ALTSCREEN))
+	if (y < -term.histn || y >= term.row)
 		return 0;
-
-	if (sel.type == SEL_RECTANGULAR)
-		return BETWEEN(y, sel.nb.y, sel.ne.y)
-		    && BETWEEN(x, sel.nb.x, sel.ne.x);
-
-	return BETWEEN(y, sel.nb.y, sel.ne.y)
-	    && (y != sel.nb.y || x >= sel.nb.x)
-	    && (y != sel.ne.y || x <= sel.ne.x);
+	return (TLINE(y)[term.col - 1].mode & ATTR_WRAP) != 0;
 }
 
-void
-selsnap(int *x, int *y, int direction)
+static void
+selclearspan(void)
 {
-	int newx, newy, xt, yt;
-	int delim, prevdelim;
-	const Glyph *gp, *prevgp;
-
-	switch (sel.snap) {
-	case SNAP_WORD:
-		/*
-		 * Snap around if the word wraps around at the end or
-		 * beginning of a line.
-		 */
-		prevgp = &term.line[*y][*x];
-		prevdelim = ISDELIM(prevgp->u);
-		for (;;) {
-			newx = *x + direction;
-			newy = *y;
-			if (!BETWEEN(newx, 0, term.col - 1)) {
-				newy += direction;
-				newx = (newx + term.col) % term.col;
-				if (!BETWEEN(newy, 0, term.row - 1))
-					break;
-
-				if (direction > 0)
-					yt = *y, xt = *x;
-				else
-					yt = newy, xt = newx;
-				if (!(term.line[yt][xt].mode & ATTR_WRAP))
-					break;
-			}
-
-			if (newx >= tlinelen(newy))
-				break;
-
-			gp = &term.line[newy][newx];
-			delim = ISDELIM(gp->u);
-			if (!(gp->mode & ATTR_WDUMMY) && (delim != prevdelim
-					|| (delim && gp->u != prevgp->u)))
-				break;
-
-			*x = newx;
-			*y = newy;
-			prevgp = gp;
-			prevdelim = delim;
-		}
-		break;
-	case SNAP_LINE:
-		/*
-		 * Snap around if the the previous line or the current one
-		 * has set ATTR_WRAP at its end. Then the whole next or
-		 * previous line will be selected.
-		 */
-		*x = (direction < 0) ? 0 : term.col - 1;
-		if (direction < 0) {
-			for (; *y > 0; *y += direction) {
-				if (!(term.line[*y-1][term.col-1].mode
-						& ATTR_WRAP)) {
-					break;
-				}
-			}
-		} else if (direction > 0) {
-			for (; *y < term.row-1; *y += direction) {
-				if (!(term.line[*y][term.col-1].mode
-						& ATTR_WRAP)) {
-					break;
-				}
-			}
-		}
-		break;
-	}
-}
-
-char *
-getsel(void)
-{
-	char *str, *ptr;
-	int y, bufsize, lastx, linelen;
-	const Glyph *gp, *last;
-
-	if (sel.ob.x == -1)
-		return NULL;
-
-	bufsize = (term.col+1) * (sel.ne.y-sel.nb.y+1) * UTF_SIZ;
-	ptr = str = xmalloc(bufsize);
-
-	/* append every set & selected glyph to the selection */
-	for (y = sel.nb.y; y <= sel.ne.y; y++) {
-		if ((linelen = tlinelen(y)) == 0) {
-			*ptr++ = '\n';
-			continue;
-		}
-
-		if (sel.type == SEL_RECTANGULAR) {
-			gp = &term.line[y][sel.nb.x];
-			lastx = sel.ne.x;
-		} else {
-			gp = &term.line[y][sel.nb.y == y ? sel.nb.x : 0];
-			lastx = (sel.ne.y == y) ? sel.ne.x : term.col-1;
-		}
-		last = &term.line[y][MIN(lastx, linelen-1)];
-		while (last >= gp && last->u == ' ')
-			--last;
-
-		for ( ; gp <= last; ++gp) {
-			if (gp->mode & ATTR_WDUMMY)
-				continue;
-
-			ptr += utf8encode(gp->u, ptr);
-		}
-
-		/*
-		 * Copy and pasting of line endings is inconsistent
-		 * in the inconsistent terminal and GUI world.
-		 * The best solution seems like to produce '\n' when
-		 * something is copied from st and convert '\n' to
-		 * '\r', when something to be pasted is received by
-		 * st.
-		 * FIXME: Fix the computer world.
-		 */
-		if ((y < sel.ne.y || lastx >= linelen) &&
-		    (!(last->mode & ATTR_WRAP) || sel.type == SEL_RECTANGULAR))
-			*ptr++ = '\n';
-	}
-	*ptr = 0;
-	return str;
+	/* CLEAR_SELECTION: forget the highlighted span, keep the mark */
+	if (sel.op)
+		tfulldirt();
+	sel.beg.row = sel.beg.col = sel.end.row = sel.end.col = 0;
 }
 
 void
 selclear(void)
 {
-	if (sel.ob.x == -1)
+	/* CLEAR_ALL_SELECTION and forget about the selection */
+	if (sel.op)
+		tfulldirt();
+	sel.beg.row = sel.beg.col = sel.end.row = sel.end.col = 0;
+	sel.mark.row = sel.mark.col = 0;
+	sel.op = SELECTION_CLEAR;
+}
+
+static void
+selcheck(void)
+{
+	if (!sel.op)
 		return;
-	sel.mode = SEL_IDLE;
-	sel.ob.x = -1;
-	tsetdirt(sel.nb.y, sel.ne.y);
+	if (!BETWEEN(sel.beg.row, -term.histn, term.row - 1) ||
+	    !BETWEEN(sel.mark.row, -term.histn, term.row - 1) ||
+	    !BETWEEN(sel.end.row, -term.histn, term.row))
+		selclear();
+}
+
+static void
+selchanged(void)
+{
+	while (sel.beg.col < tlinelen(sel.beg.row) &&
+	       NOCHAR(TLINE(sel.beg.row)[sel.beg.col]))
+		++sel.beg.col;
+	if (sel.end.row < term.row) {
+		while (sel.end.col < tlinelen(sel.end.row) &&
+		       NOCHAR(TLINE(sel.end.row)[sel.end.col]))
+			++sel.end.col;
+	}
+	tfulldirt();
+}
+
+int
+selected(int x, int y)
+{
+	if (!sel.op || sel.screen != IS_SET(MODE_ALTSCREEN))
+		return 0;
+
+	if (sel.rect) {
+		return BETWEEN(y, sel.beg.row, sel.end.row) &&
+		       x >= sel.beg.col && x < sel.end.col;
+	}
+
+	if (y < sel.beg.row || y > sel.end.row)
+		return 0;
+	if (y == sel.beg.row && x < sel.beg.col)
+		return 0;
+	if (y == sel.end.row && x >= sel.end.col)
+		return 0;
+	return 1;
+}
+
+static void
+selstartcr(int col, int row)
+{
+	sel.mark.row = row - term.scr;
+	sel.mark.col = col;
+	LIMIT(sel.mark.row, -term.histn, term.row - 1);
+	LIMIT(sel.mark.col, 0, term.col - 1);
+
+	while (sel.mark.col > 0 && NOCHAR(TLINE(sel.mark.row)[sel.mark.col]))
+		--sel.mark.col;
+
+	if (sel.op) {
+		/* clear the old selection */
+		sel.beg = sel.end = sel.mark;
+	}
+
+	sel.op = SELECTION_INIT;
+	sel.screen = IS_SET(MODE_ALTSCREEN);
+	tfulldirt();
+}
+
+static int
+seldelimclass(Rune u)
+{
+	if (iswspace(u))
+		return 2;
+	return u <= 0xff && u && strchr(cutchars, u) != NULL;
+}
+
+static void
+seldelimword(int up, SelPos *mark, SelPos *ret)
+{
+	int col, row, dirnadd, tcol, trow, w1;
+	SelPos bound;
+	Line l;
+
+	if (up) {
+		bound.row = -term.histn - 1;
+		bound.col = 0;
+		dirnadd = -1;
+	} else {
+		bound.row = term.row;
+		bound.col = term.col - 1;
+		dirnadd = 1;
+	}
+
+	row = mark->row;
+	col = MAX(mark->col, 0);
+	LIMIT(col, 0, term.col - 1);
+
+	l = TLINE(row);
+	w1 = seldelimclass(l[col].u);
+
+	for (;;) {
+		for (; col != bound.col; col += dirnadd) {
+			if (NOCHAR(l[col + dirnadd]))
+				continue;
+			if (seldelimclass(l[col + dirnadd].u) != w1)
+				break;
+		}
+
+		if (col == bound.col && row != bound.row) {
+			if (tlinewrapped(row - (up ? 1 : 0))) {
+				trow = row + dirnadd;
+				tcol = up ? term.col - 1 : 0;
+
+				if (trow < -term.histn || trow >= term.row)
+					break;
+				if (seldelimclass(TLINE(trow)[tcol].u) != w1)
+					break;
+
+				row = trow;
+				col = tcol;
+				l = TLINE(row);
+				continue;
+			}
+		}
+		break;
+	}
+
+	if (!up)
+		col++; /* put us on one past the end */
+
+	ret->row = row;
+	ret->col = col;
+}
+
+static void
+selextendcr(int col, int row, int button3, int buttonpress, int clickchange)
+{
+	SelPos pos;
+	int closeleft = 0;
+
+	switch (sel.op) {
+	case SELECTION_INIT:
+		sel.beg.row = sel.beg.col = sel.end.row = sel.end.col = 0;
+		sel.op = SELECTION_BEGIN;
+		/* FALLTHROUGH */
+	case SELECTION_BEGIN:
+		if (row != sel.mark.row || col != sel.mark.col ||
+		    (!button3 && buttonpress))
+			sel.op = SELECTION_CONT;
+		break;
+	case SELECTION_DONE:
+		sel.op = SELECTION_CONT;
+		/* FALLTHROUGH */
+	case SELECTION_CONT:
+		break;
+	case SELECTION_CLEAR:
+		selstartcr(col, row);
+		/* FALLTHROUGH */
+	default:
+		return;
+	}
+
+	if (sel.beg.col == sel.end.col && sel.beg.col != sel.mark.col &&
+	    sel.beg.row == sel.end.row && sel.beg.row != sel.mark.row)
+		sel.beg = sel.end = sel.mark;
+
+	pos.col = col;
+	pos.row = row - term.scr;
+
+	if (button3 && buttonpress) {
+		/* button3 press: extend at whichever edge we are closest to */
+		if (ROWCOL_IS_BEFORE(pos, sel.beg) ||
+		    (!ROWCOL_IS_AFTER(pos, sel.end) &&
+		     ((pos.col - sel.beg.col) + (pos.row - sel.beg.row) * term.col) <
+		     ((sel.end.col - pos.col) + (sel.end.row - pos.row) * term.col)))
+			closeleft = 1;
+
+		if (closeleft) {
+			sel.beg = pos;
+			sel.mark.row = sel.end.row;
+			sel.mark.col = sel.end.col - (sel.clicks == 2);
+		} else {
+			sel.end = pos;
+			sel.mark = sel.beg;
+		}
+	} else {
+		/* button1 drag or button3 drag */
+		if (ROWCOL_IS_AFTER(sel.mark, pos)) {
+			if (sel.mark.row == sel.end.row &&
+			    sel.mark.col == sel.end.col &&
+			    clickchange && sel.clicks == 2)
+				sel.mark.col--;
+
+			sel.beg = pos;
+			sel.end.row = sel.mark.row;
+			sel.end.col = sel.mark.col + (sel.clicks == 2);
+		} else {
+			sel.beg = sel.mark;
+			sel.end = pos;
+		}
+	}
+
+	if (sel.clicks == 1) {
+		if (sel.beg.col > tlinelen(sel.beg.row) &&
+		    !tlinewrapped(sel.beg.row) && !sel.rect)
+			sel.beg.col = term.col;
+		if (sel.end.col > tlinelen(sel.end.row) &&
+		    !tlinewrapped(sel.end.row) && !sel.rect)
+			sel.end.col = term.col;
+	} else if (sel.clicks == 2) {
+		if (ROWCOL_IS_AFTER(sel.end, sel.beg))
+			sel.end.col--;
+		seldelimword(1, &sel.beg, &sel.beg);
+		seldelimword(0, &sel.end, &sel.end);
+	} else if (sel.clicks == 3) {
+		if (ROWCOL_IS_AFTER(sel.mark, sel.beg))
+			sel.mark.col++;
+
+		sel.beg.col = 0;
+		sel.end.col = term.col;
+
+		/* select a complete logical line */
+		while (sel.beg.row > -term.histn && tlinewrapped(sel.beg.row - 1))
+			sel.beg.row--;
+		while (sel.end.row < term.row && tlinewrapped(sel.end.row))
+			sel.end.row++;
+	}
+
+	if (button3 && buttonpress) {
+		/* mark may need to be changed */
+		if (closeleft) {
+			sel.mark.row = sel.end.row;
+			sel.mark.col = sel.end.col - (sel.clicks == 2);
+		} else {
+			sel.mark = sel.beg;
+		}
+	}
+
+	if (sel.rect && sel.beg.col > sel.end.col) {
+		col = sel.beg.col;
+		sel.beg.col = sel.end.col;
+		sel.end.col = col;
+	}
+
+	selchanged();
+}
+
+/*
+ * Mark or select text based upon number of clicks: 1, 2, or 3
+ * Returns the click count that should be remembered by the caller
+ * (the "selection" extension resets it to 1 after extending).
+ */
+int
+selclick(int clicks, int col, int row, int rect)
+{
+	clicks = ((clicks - 1) % 3) + 1;
+	sel.clicks = clicks;
+	sel.rect = rect;
+
+	if (clicks == 2 && !sel.rect && selpatternextend()) {
+		sel.screen = IS_SET(MODE_ALTSCREEN);
+		sel.op = SELECTION_CONT;
+		return 1;
+	}
+
+	selstartcr(col, row);
+
+	if (clicks == 2 || clicks == 3)
+		selextendcr(sel.mark.col, sel.mark.row + term.scr, 0, 1, 0);
+
+	return clicks;
+}
+
+/*
+ * Extend the selection to the specified col/row (view coordinates)
+ * flag == 0 ==> button 1 drag
+ * flag == 1 ==> button 3 press
+ * flag == 2 ==> button 3 motion
+ */
+void
+selextend(int col, int row, int flag)
+{
+	LIMIT(col, 0, term.col);
+	LIMIT(row, 0, term.row - 1);
+
+	/*
+	 * If we're selecting characters (single click) then we must check
+	 * first if we are at the same place as the original mark. If we are
+	 * then select nothing.
+	 */
+	if ((sel.clicks % 3) == 1 && !flag && col == sel.mark.col &&
+	    row == sel.mark.row + term.scr) {
+		sel.beg.row = sel.end.row = 0;
+		sel.beg.col = sel.end.col = 0;
+		sel.clicks = 4;
+		tfulldirt();
+		return;
+	}
+
+	if (sel.clicks == 4)
+		sel.clicks = 1;
+
+	selextendcr(col, row, !!flag, flag == 1, 0);
+}
+
+/* double click on button 3 when already selected */
+void
+selrotate(int col, int row)
+{
+	sel.clicks = sel.clicks % 3 + 1;
+	selextendcr(col, row, 1, 0, 1);
+}
+
+/* the selection is being dragged and button 1 was released */
+int
+selmakeready(void)
+{
+	switch (sel.op) {
+	case SELECTION_CONT:
+		break;
+	case SELECTION_INIT:
+		sel.beg.row = sel.beg.col = sel.end.row = sel.end.col = 0;
+		/* FALLTHROUGH */
+	case SELECTION_BEGIN:
+		sel.op = SELECTION_DONE;
+		/* FALLTHROUGH */
+	default:
+		return 0;
+	}
+
+	sel.op = SELECTION_DONE;
+
+	if (sel.clicks == 4)
+		return 0; /* nothing selected, go away */
+	return 1;
+}
+
+/* text of the span [beg, end), urxvt style */
+static char *
+gettext(SelPos beg, SelPos end, int rect)
+{
+	char *str, *ptr;
+	int row, col, endcol, size;
+	Line l;
+
+	if (end.row < beg.row)
+		return NULL;
+
+	size = (end.row - beg.row + 1) * (term.col + 1) * UTF_SIZ + 1;
+	ptr = str = xmalloc(size);
+
+	col = beg.col;
+	for (row = beg.row; row <= end.row; row++, col = 0) {
+		if (rect) {
+			col = beg.col;
+			endcol = end.col;
+		} else {
+			endcol = tlinelen(row);
+		}
+		col = MAX(col, 0);
+		if (row == end.row)
+			endcol = MIN(endcol, end.col);
+
+		if (row < term.row && row >= -term.histn) {
+			l = TLINE(row);
+			for (; col < endcol && col < term.col; col++) {
+				if (NOCHAR(l[col]))
+					continue;
+				ptr += utf8encode(l[col].u, ptr);
+			}
+		}
+
+		if (rect) {
+			while (ptr > str && ptr[-1] != '\n' &&
+			       (ptr[-1] == ' ' || ptr[-1] == '\t'))
+				--ptr;
+			*ptr++ = '\n';
+		} else if (!tlinewrapped(row) &&
+		           (row != end.row || endcol != end.col) &&
+		           (row != beg.row || beg.col < term.col)) {
+			*ptr++ = '\n';
+		}
+	}
+	*ptr = '\0';
+
+	if (ptr == str) {
+		free(str);
+		return NULL;
+	}
+	return str;
+}
+
+char *
+getsel(void)
+{
+	if (!sel.op)
+		return NULL;
+	return gettext(sel.beg, sel.end, sel.rect);
+}
+
+/* programmatic selection (used by the extensions), absolute rows */
+void
+selset(int brow, int bcol, int erow, int ecol, int rect)
+{
+	sel.op = SELECTION_DONE;
+	sel.screen = IS_SET(MODE_ALTSCREEN);
+	sel.rect = rect;
+	sel.clicks = 1;
+	sel.beg.row = brow;
+	sel.beg.col = bcol;
+	sel.end.row = erow;
+	sel.end.col = ecol;
+	sel.mark = sel.beg;
+	tfulldirt();
+}
+
+/* selection rows move when lines are pushed into the scrollback */
+static void
+selshift(int top, int bot, int n)
+{
+	if (!sel.op || sel.screen != IS_SET(MODE_ALTSCREEN))
+		return;
+	if (sel.beg.row <= bot) {
+		sel.beg.row -= n;
+		sel.end.row -= n;
+		sel.mark.row -= n;
+		selcheck();
+	}
 }
 
 void
@@ -850,6 +1124,10 @@ ttywrite(const char *s, size_t n, int may_echo)
 {
 	const char *next;
 
+	/* the tt_write hooks of the extensions */
+	if (extttywrite(s, n))
+		return;
+
 	if (may_echo && IS_SET(MODE_ECHO))
 		twrite(s, n, 1);
 
@@ -955,9 +1233,9 @@ tattrset(int attr)
 {
 	int i, j;
 
-	for (i = 0; i < term.row-1; i++) {
-		for (j = 0; j < term.col-1; j++) {
-			if (term.line[i][j].mode & attr)
+	for (i = 0; i < term.row; i++) {
+		for (j = 0; j < term.col; j++) {
+			if (VLINE(i)[j].mode & attr)
 				return 1;
 		}
 	}
@@ -984,10 +1262,12 @@ void
 tsetdirtattr(int attr)
 {
 	int i, j;
+	Line l;
 
-	for (i = 0; i < term.row-1; i++) {
-		for (j = 0; j < term.col-1; j++) {
-			if (term.line[i][j].mode & attr) {
+	for (i = 0; i < term.row; i++) {
+		l = VLINE(i);
+		for (j = 0; j < term.col; j++) {
+			if (l[j].mode & attr) {
 				tsetdirt(i, i);
 				break;
 			}
@@ -1001,10 +1281,12 @@ tfulldirt(void)
 	tsetdirt(0, term.row-1);
 }
 
+static TCursor savedc[2]; /* DECSC per screen */
+
 void
 tcursor(int mode)
 {
-	static TCursor c[2];
+	TCursor *c = savedc;
 	int alt = IS_SET(MODE_ALTSCREEN);
 
 	if (mode == CURSOR_SAVE) {
@@ -1035,6 +1317,11 @@ treset(void)
 	memset(term.trantbl, CS_USA, sizeof(term.trantbl));
 	term.charset = 0;
 
+	/* a full reset also forgets the scrollback, like urxvt */
+	term.histn = 0;
+	term.scr = 0;
+	selclear();
+
 	for (i = 0; i < 2; i++) {
 		tmoveto(0, 0);
 		tcursor(CURSOR_SAVE);
@@ -1047,6 +1334,9 @@ void
 tnew(int col, int row)
 {
 	term = (Term){ .c = { .attr = { .fg = defaultfg, .bg = defaultbg } } };
+	term.histsize = MAX(savelines, 0);
+	if (term.histsize)
+		term.hist = calloc(term.histsize, sizeof(Line));
 	tresize(col, row);
 	treset();
 }
@@ -1059,7 +1349,145 @@ tswapscreen(void)
 	term.line = term.alt;
 	term.alt = tmp;
 	term.mode ^= MODE_ALTSCREEN;
+	term.scr = 0;
 	tfulldirt();
+}
+
+void
+tclearline(Line l, int x1, int x2, Glyph attr)
+{
+	int x;
+
+	for (x = x1; x < x2; x++) {
+		l[x].fg = attr.fg;
+		l[x].bg = attr.bg;
+		l[x].mode = 0;
+		l[x].u = ' ';
+	}
+}
+
+/* move a screen line into the scrollback, *l receives a recycled line */
+void
+histpush(Line *l)
+{
+	Line old;
+
+	term.histi = (term.histi + 1) % term.histsize;
+	old = term.hist[term.histi];
+	term.hist[term.histi] = *l;
+	if (!old)
+		old = xmalloc(term.col * sizeof(Glyph));
+	*l = old;
+	if (term.histn < term.histsize)
+		term.histn++;
+}
+
+/* scrollTtyOutput: jump to the bottom on terminal output */
+void
+tzeroscroll(void)
+{
+	if (term.scr && scrollttyoutput && !ttysuspended) {
+		term.scr = 0;
+		tfulldirt();
+	}
+}
+
+void
+kscrollto(int n)
+{
+	/* the scrollback belongs to the primary screen */
+	if (IS_SET(MODE_ALTSCREEN))
+		n = 0;
+	LIMIT(n, 0, term.histn);
+	if (n == term.scr)
+		return;
+	term.scr = n;
+	tfulldirt();
+}
+
+int
+kscroll(int n)
+{
+	int old = term.scr;
+
+	kscrollto(term.scr + n);
+	return term.scr != old;
+}
+
+void
+kscrollup(const Arg *a)
+{
+	int n = a->i;
+
+	if (n < 0)
+		n = MAX(term.row + n, 1);
+	kscroll(n);
+}
+
+void
+kscrolldown(const Arg *a)
+{
+	int n = a->i;
+
+	if (n < 0)
+		n = MAX(term.row + n, 1);
+	kscroll(-n);
+}
+
+int
+tiscrlf(void)
+{
+	return IS_SET(MODE_CRLF);
+}
+
+int
+tisrows(void)
+{
+	return term.row;
+}
+
+int
+tiscols(void)
+{
+	return term.col;
+}
+
+/* "command:" keysym actions: as if received from the tty */
+void
+twriteinput(const char *s, size_t n)
+{
+	twrite(s, n, 0);
+}
+
+void
+selsetrect(int rect)
+{
+	sel.rect = rect;
+}
+
+/* CLEAR_SELECTION, e.g. when somebody else took the selection */
+void
+selhide(void)
+{
+	selclearspan();
+}
+
+int
+tisaltscreen(void)
+{
+	return IS_SET(MODE_ALTSCREEN);
+}
+
+int
+tscrolloffset(void)
+{
+	return term.scr;
+}
+
+int
+thistlen(void)
+{
+	return term.histn;
 }
 
 void
@@ -1069,6 +1497,14 @@ tscrolldown(int orig, int n)
 	Line temp;
 
 	LIMIT(n, 0, term.bot-orig+1);
+	if (n <= 0)
+		return;
+
+	selscroll(orig, term.bot, -n);
+
+	/* sever the line above the region and the bottommost line */
+	if (orig > 0)
+		term.line[orig-1][term.col-1].mode &= ~ATTR_WRAP;
 
 	tsetdirt(orig, term.bot-n);
 	tclearregion(0, term.bot-n+1, term.col-1, term.bot);
@@ -1078,8 +1514,7 @@ tscrolldown(int orig, int n)
 		term.line[i] = term.line[i-n];
 		term.line[i-n] = temp;
 	}
-
-	selscroll(orig, n);
+	term.line[term.bot][term.col-1].mode &= ~ATTR_WRAP;
 }
 
 void
@@ -1089,36 +1524,70 @@ tscrollup(int orig, int n)
 	Line temp;
 
 	LIMIT(n, 0, term.bot-orig+1);
+	if (n <= 0)
+		return;
 
-	tclearregion(0, orig, term.col-1, orig+n-1);
-	tsetdirt(orig+n, term.bot);
+	/* sever bottommost line */
+	term.line[term.bot][term.col-1].mode &= ~ATTR_WRAP;
+
+	if (orig == 0 && term.histsize > 0 &&
+	    (!IS_SET(MODE_ALTSCREEN) || secondaryscroll)) {
+		/*
+		 * urxvt saves lines scrolled off the top of the screen
+		 * into the scrollback, even with a scroll region that does
+		 * not extend to the bottom of the screen.
+		 */
+		for (i = 0; i < n; i++)
+			histpush(&term.line[i]);
+		for (i = 0; i < n; i++)
+			tclearline(term.line[i], 0, term.col, term.c.attr);
+		selshift(orig, term.bot, n);
+		tsetextshift(n);
+		if (term.scr) {
+			if (scrollwithbuffer && term.scr != term.histn)
+				term.scr += n;
+			LIMIT(term.scr, 0, term.histn);
+		}
+	} else {
+		selscroll(orig, term.bot, n);
+		/* sever line above scroll region */
+		if (orig > 0)
+			term.line[orig-1][term.col-1].mode &= ~ATTR_WRAP;
+		for (i = orig; i < orig+n; i++)
+			tclearline(term.line[i], 0, term.col, term.c.attr);
+	}
+	tsetdirt(orig, term.bot);
 
 	for (i = orig; i <= term.bot-n; i++) {
 		temp = term.line[i];
 		term.line[i] = term.line[i+n];
 		term.line[i+n] = temp;
 	}
-
-	selscroll(orig, -n);
+	if (term.scr)
+		tfulldirt();
 }
 
+/* selection handling for scrolls that don't touch the scrollback */
 void
-selscroll(int orig, int n)
+selscroll(int row1, int row2, int count)
 {
-	if (sel.ob.x == -1 || sel.alt != IS_SET(MODE_ALTSCREEN))
+	if (!sel.op || sel.screen != IS_SET(MODE_ALTSCREEN))
 		return;
 
-	if (BETWEEN(sel.nb.y, orig, term.bot) != BETWEEN(sel.ne.y, orig, term.bot)) {
+	if ((sel.beg.row < row1 && sel.end.row > row1) ||
+	    (sel.beg.row < row2 && sel.end.row > row2) ||
+	    (sel.beg.row - count < row1 && sel.beg.row >= row1) ||
+	    (sel.beg.row - count > row2 && sel.beg.row <= row2) ||
+	    (sel.end.row - count < row1 && sel.end.row >= row1) ||
+	    (sel.end.row - count > row2 && sel.end.row <= row2)) {
 		selclear();
-	} else if (BETWEEN(sel.nb.y, orig, term.bot)) {
-		sel.ob.y += n;
-		sel.oe.y += n;
-		if (sel.ob.y < term.top || sel.ob.y > term.bot ||
-		    sel.oe.y < term.top || sel.oe.y > term.bot) {
-			selclear();
-		} else {
-			selnormalize();
-		}
+	} else if (sel.end.row >= row1 && sel.end.row <= row2) {
+		/* move selected region too */
+		sel.beg.row -= count;
+		sel.end.row -= count;
+		sel.mark.row -= count;
+		selcheck();
+		tfulldirt();
 	}
 }
 
@@ -1145,6 +1614,9 @@ csiparse(void)
 	csiescseq.narg = 0;
 	if (*p == '?') {
 		csiescseq.priv = 1;
+		p++;
+	} else if (*p == '>') {
+		csiescseq.priv = 2;
 		p++;
 	}
 
@@ -1190,6 +1662,7 @@ tmoveto(int x, int y)
 	term.c.state &= ~CURSOR_WRAPNEXT;
 	term.c.x = LIMIT(x, 0, term.col-1);
 	term.c.y = LIMIT(y, miny, maxy);
+	tzeroscroll();
 }
 
 void
@@ -1213,6 +1686,9 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 	   BETWEEN(u, 0x41, 0x7e) && vt100_0[u - 0x41])
 		utf8decode(vt100_0[u - 0x41], &u, UTF_SIZ);
 
+	if ((term.line[y][x].mode & ATTR_TABPAD) || term.line[y][x].u == '\t')
+		tuntab(term.line[y], x);
+
 	if (term.line[y][x].mode & ATTR_WIDE) {
 		if (x+1 < term.col) {
 			term.line[y][x+1].u = ' ';
@@ -1228,6 +1704,19 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 	term.dirty[y] = 1;
 	term.line[y][x] = *attr;
 	term.line[y][x].u = u;
+	term.line[y][x].mode |= ATTR_SET;
+}
+
+/* a stored tab gets overwritten: turn it back into plain spaces */
+void
+tuntab(Line l, int x)
+{
+	while (x > 0 && (l[x].mode & ATTR_TABPAD))
+		x--;
+	if (l[x].u == '\t')
+		l[x].u = ' ';
+	for (x++; x < term.col && (l[x].mode & ATTR_TABPAD); x++)
+		l[x].mode &= ~ATTR_TABPAD;
 }
 
 void
@@ -1246,12 +1735,13 @@ tclearregion(int x1, int y1, int x2, int y2)
 	LIMIT(y1, 0, term.row-1);
 	LIMIT(y2, 0, term.row-1);
 
+	tzeroscroll();
 	for (y = y1; y <= y2; y++) {
 		term.dirty[y] = 1;
 		for (x = x1; x <= x2; x++) {
 			gp = &term.line[y][x];
 			if (selected(x, y))
-				selclear();
+				selclearspan();
 			gp->fg = term.c.attr.fg;
 			gp->bg = term.c.attr.bg;
 			gp->mode = 0;
@@ -1273,6 +1763,8 @@ tdeletechar(int n)
 	size = term.col - src;
 	line = term.line[term.c.y];
 
+	if (selected(term.c.x, term.c.y) || selected(term.col-1, term.c.y))
+		selclearspan();
 	memmove(&line[dst], &line[src], size * sizeof(Glyph));
 	tclearregion(term.col-n, term.c.y, term.col-1, term.c.y);
 }
@@ -1290,6 +1782,8 @@ tinsertblank(int n)
 	size = term.col - dst;
 	line = term.line[term.c.y];
 
+	if (selected(term.c.x, term.c.y) || selected(term.col-1, term.c.y))
+		selclearspan();
 	memmove(&line[dst], &line[src], size * sizeof(Glyph));
 	tclearregion(src, term.c.y, dst - 1, term.c.y);
 }
@@ -1297,6 +1791,7 @@ tinsertblank(int n)
 void
 tinsertblankline(int n)
 {
+	tzeroscroll();
 	if (BETWEEN(term.c.y, term.top, term.bot))
 		tscrolldown(term.c.y, n);
 }
@@ -1304,6 +1799,7 @@ tinsertblankline(int n)
 void
 tdeleteline(int n)
 {
+	tzeroscroll();
 	if (BETWEEN(term.c.y, term.top, term.bot))
 		tscrollup(term.c.y, n);
 }
@@ -1545,27 +2041,49 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1034: /* 1034: enable 8-bit mode for keyboard input */
 				xsetmode(set, MODE_8BIT);
 				break;
-			case 1049: /* swap screen & set/restore cursor as xterm */
-				if (!allowaltscreen)
-					break;
-				tcursor((set) ? CURSOR_SAVE : CURSOR_LOAD);
-				/* FALLTHROUGH */
-			case 47: /* swap screen buffer */
-			case 1047: /* swap screen buffer */
+			case 47: /* secondary screen */
 				if (!allowaltscreen)
 					break;
 				alt = IS_SET(MODE_ALTSCREEN);
-				if (alt) {
-					tclearregion(0, 0, term.col-1,
-							term.row-1);
-				}
 				if (set ^ alt) /* set is always 1 or 0 */
 					tswapscreen();
-				if (*args != 1049)
+				break;
+			case 1047: /* secondary screen w/ clearing last */
+				if (!allowaltscreen)
 					break;
-				/* FALLTHROUGH */
+				alt = IS_SET(MODE_ALTSCREEN);
+				if (!set)
+					tclearregion(0, 0, term.col-1, term.row-1);
+				if (set ^ alt)
+					tswapscreen();
+				break;
+			case 1049: /* secondary screen w/ clearing first */
+				if (!allowaltscreen)
+					break;
+				alt = IS_SET(MODE_ALTSCREEN);
+				if (set)
+					tcursor(CURSOR_SAVE);
+				if (set ^ alt)
+					tswapscreen();
+				if (set)
+					tclearregion(0, 0, term.col-1, term.row-1);
+				else
+					tcursor(CURSOR_LOAD);
+				break;
 			case 1048: /* save/restore cursor (like DECSC/DECRC) */
 				tcursor((set) ? CURSOR_SAVE : CURSOR_LOAD);
+				break;
+			case 1010: /* rxvt: don't scroll to bottom on tty output */
+				scrollttyoutput = !set;
+				break;
+			case 1011: /* rxvt: scroll to bottom on key press */
+				scrollttykeypress = set;
+				break;
+			case 1005: /* UTF-8 mouse mode */
+				xsetmode(set, MODE_MOUSEUTF8);
+				break;
+			case 1015: /* urxvt mouse mode */
+				xsetmode(set, MODE_MOUSEURXVT);
 				break;
 			case 2004: /* 2004: bracketed paste mode */
 				xsetmode(set, MODE_BRCKTPASTE);
@@ -1573,12 +2091,6 @@ tsetmode(int priv, int set, const int *args, int narg)
 			/* Not implemented mouse modes. See comments there. */
 			case 1001: /* mouse highlight mode; can hang the
 				      terminal by design when implemented. */
-			case 1005: /* UTF-8 mouse mode; will confuse
-				      applications not supporting UTF-8
-				      and luit. */
-			case 1015: /* urxvt mangled mouse mode; incompatible
-				      and can be mistaken for other control
-				      codes. */
 				break;
 			default:
 				fprintf(stderr,
@@ -1617,6 +2129,9 @@ csihandle(void)
 {
 	char buf[40];
 	int len;
+
+	if (csiescseq.priv == 2)
+		return; /* CSI > ... (DA2, modifyOtherKeys, ...) */
 
 	switch (csiescseq.mode[0]) {
 	default:
@@ -1729,7 +2244,8 @@ csihandle(void)
 			tclearregion(0, 0, term.col-1, term.row-1);
 			break;
 		default:
-			goto unknown;
+			/* urxvt ignores ED 3 (and keeps the scrollback) */
+			break;
 		}
 		break;
 	case 'K': /* EL -- Clear line */
@@ -2136,12 +2652,41 @@ tdump(void)
 void
 tputtab(int n)
 {
-	uint x = term.c.x;
+	tputtabht(n, 0);
+}
+
+void
+tputtabht(int n, int ht)
+{
+	uint x = term.c.x, i;
+	Line l = term.line[term.c.y];
+	Glyph base = l[x];
 
 	if (n > 0) {
+		ht = ht && pastabletabs && l[x].u == ' ' &&
+		     !(l[x].mode & (ATTR_WIDE|ATTR_WDUMMY|ATTR_TABPAD));
 		while (x < term.col && n--)
-			for (++x; x < term.col && !term.tabs[x]; ++x)
-				/* nothing */ ;
+			for (++x; x < term.col && !term.tabs[x]; ++x) {
+				if (l[x].u != ' ' || l[x].mode != base.mode ||
+				    l[x].fg != base.fg || l[x].bg != base.bg)
+					ht = 0;
+			}
+		x = MIN(x, term.col - 1);
+		/*
+		 * urxvt (pastableTabs) stores horizontal tabs as characters
+		 * inside the text buffer so they can be selected and pasted
+		 */
+		if (ht && x > term.c.x) {
+			base.mode &= ~(ATTR_WRAP);
+			l[term.c.x] = base;
+			l[term.c.x].u = '\t';
+			l[term.c.x].mode |= ATTR_SET;
+			for (i = term.c.x + 1; i < x; i++) {
+				l[i] = base;
+				l[i].u = ' ';
+				l[i].mode |= ATTR_TABPAD;
+			}
+		}
 	} else if (n < 0) {
 		while (x > 0 && n++)
 			for (--x; x > 0 && !term.tabs[x]; --x)
@@ -2213,7 +2758,7 @@ tcontrolcode(uchar ascii)
 {
 	switch (ascii) {
 	case '\t':   /* HT */
-		tputtab(1);
+		tputtabht(1, 1);
 		return;
 	case '\b':   /* BS */
 		tmoveto(term.c.x-1, term.c.y);
@@ -2369,6 +2914,10 @@ eschandle(uchar ascii)
 		xloadcols();
 		xsetmode(0, MODE_HIDE);
 		xsetmode(0, MODE_BRCKTPASTE);
+		xsetmode(0, MODE_MOUSE|MODE_MOUSESGR|MODE_MOUSEURXVT|
+		         MODE_MOUSEUTF8|MODE_APPKEYPAD|MODE_APPCURSOR|
+		         MODE_FOCUS);
+		xsetpointermotion(0);
 		break;
 	case '=': /* DECPAM -- Application keypad */
 		xsetmode(1, MODE_APPKEYPAD);
@@ -2500,8 +3049,9 @@ check_control_code:
 		 */
 		return;
 	}
+	tzeroscroll();
 	if (selected(term.c.x, term.c.y))
-		selclear();
+		selclearspan();
 
 	gp = &term.line[term.c.y][term.c.x];
 	if (IS_SET(MODE_WRAP) && (term.c.state & CURSOR_WRAPNEXT)) {
@@ -2516,8 +3066,10 @@ check_control_code:
 	}
 
 	if (term.c.x+width > term.col) {
-		if (IS_SET(MODE_WRAP))
+		if (IS_SET(MODE_WRAP)) {
+			gp->mode |= ATTR_WRAP;
 			tnewline(1);
+		}
 		else
 			tmoveto(term.col - width, term.c.y);
 		gp = &term.line[term.c.y][term.c.x];
@@ -2529,7 +3081,7 @@ check_control_code:
 	if (width == 2) {
 		gp->mode |= ATTR_WIDE;
 		if (term.c.x+1 < term.col) {
-			if (gp[1].mode == ATTR_WIDE && term.c.x+2 < term.col) {
+			if ((gp[1].mode & ATTR_WIDE) && term.c.x+2 < term.col) {
 				gp[2].u = ' ';
 				gp[2].mode &= ~ATTR_WDUMMY;
 			}
@@ -2576,14 +3128,171 @@ twrite(const char *buf, int buflen, int show_ctrl)
 	return n;
 }
 
+static int
+rawlinelen(Line l, int col)
+{
+	int i = col;
+
+	if (l[i - 1].mode & ATTR_WRAP)
+		return i;
+	while (i > 0 && !(l[i - 1].mode & (ATTR_SET|ATTR_WDUMMY|ATTR_TABPAD)))
+		--i;
+	return i;
+}
+
+static Line
+newline(int col)
+{
+	Line l = xmalloc(col * sizeof(Glyph));
+	Glyph g = { .fg = defaultfg, .bg = defaultbg };
+
+	tclearline(l, 0, col, g);
+	return l;
+}
+
+/*
+ * Resize the primary screen and the scrollback, re-wrapping all lines to
+ * the new width (like urxvt). Unlike urxvt, the screen is not anchored at
+ * the bottom: blank lines below the cursor are dropped, lines go into the
+ * scrollback only to keep the cursor visible, and come back from it when
+ * the window grows. The alternate screen is just cut or extended.
+ */
+static void
+treflow(int col, int row)
+{
+	int alt = IS_SET(MODE_ALTSCREEN);
+	Line *prim = alt ? term.alt : term.line;
+	Line *sec = alt ? term.line : term.alt;
+	TCursor *pc = alt ? &savedc[0] : &term.c;
+	int ocol = term.col, orow = term.row;
+	int total = term.histsize + row;
+	int nold, ocur, ncur = -1, last, top;
+	int p, q, i, k, plines, llen, qlines, lofs, qcol, len, prow, pcol, end;
+	Line *nb, *nsec, l;
+
+#define OLDLINE(i)	((i) < term.histn ? HLINE(term.histn - (i)) \
+			: prim[(i) - term.histn])
+
+	/* drop the blank lines below the cursor */
+	ocur = term.histn + LIMIT_RET(pc->y, 0, orow - 1);
+	for (last = term.histn + orow - 1; last > ocur; last--) {
+		if (rawlinelen(OLDLINE(last), ocol) > 0)
+			break;
+	}
+	nold = last + 1;
+
+	nb = xmalloc(total * sizeof(Line));
+	memset(nb, 0, total * sizeof(Line));
+	q = total;
+	p = nold;
+
+	/* re-wrap lines, from the bottom up */
+	while (p > 0 && q > 0) {
+		p--;
+		plines = 1;
+		llen = rawlinelen(OLDLINE(p), ocol);
+
+		while (p > 0 && (OLDLINE(p - 1)[ocol - 1].mode & ATTR_WRAP)) {
+			p--;
+			plines++;
+			llen += ocol;
+		}
+
+		qlines = MAX(0, (llen - 1) / col) + 1;
+
+		/* drop partial lines completely */
+		if (q < qlines)
+			break;
+		q -= qlines;
+
+		/* the cursor goes into the corresponding row of its line */
+		if (BETWEEN(ocur, p, p + plines - 1)) {
+			lofs = (ocur - p) * ocol + MIN(pc->x, ocol - 1);
+			ncur = q + MIN(lofs / col, qlines - 1);
+			pc->x = lofs / col >= qlines ? col - 1 : lofs % col;
+		}
+
+		lofs = 0;
+		for (k = 0; k < qlines; k++) {
+			l = nb[q + k] = newline(col);
+			qcol = 0;
+			while (lofs < llen && qcol < col) {
+				prow = p + lofs / ocol;
+				pcol = lofs % ocol;
+				len = MIN(MIN(ocol - pcol, col - qcol), llen - lofs);
+				memcpy(&l[qcol], &OLDLINE(prow)[pcol],
+				       len * sizeof(Glyph));
+				lofs += len;
+				qcol += len;
+			}
+			if (k < qlines - 1)
+				l[col - 1].mode |= ATTR_WRAP;
+			else
+				l[col - 1].mode &= ~ATTR_WRAP;
+		}
+	}
+
+#undef OLDLINE
+
+	/* the screen starts at top, the last line is visible */
+	end = total; /* one past the last line */
+	top = MAX(q, end - row);
+	if (ncur < 0)
+		ncur = end - 1;
+	if (ncur < top)
+		top = ncur;
+
+	for (i = 0; i < term.histsize; i++) {
+		free(term.hist[i]);
+		term.hist[i] = NULL;
+	}
+	for (i = 0; i < orow; i++)
+		free(prim[i]);
+	free(prim);
+
+	/* the scrollback: nb[q .. top - 1] */
+	term.histn = top - q;
+	for (i = 0; i < term.histn; i++)
+		term.hist[i] = nb[q + i];
+	term.histi = term.histn ? term.histn - 1 : 0;
+
+	/* the new primary screen */
+	prim = xmalloc(row * sizeof(Line));
+	for (i = 0; i < row; i++) {
+		k = top + i;
+		prim[i] = k < total && nb[k] ? nb[k] : newline(col);
+	}
+	for (k = top + row; k < total; k++)
+		free(nb[k]); /* can't happen, but be safe */
+	free(nb);
+	pc->y = ncur - top;
+
+	/* the alternate screen is just cut or extended */
+	nsec = xmalloc(row * sizeof(Line));
+	for (i = 0; i < row; i++) {
+		l = nsec[i] = newline(col);
+		if (i < orow) {
+			memcpy(l, sec[i], MIN(col, ocol) * sizeof(Glyph));
+			l[col - 1].mode &= ~ATTR_WRAP;
+		}
+	}
+	for (i = 0; i < orow; i++)
+		free(sec[i]);
+	free(sec);
+
+	term.line = alt ? nsec : prim;
+	term.alt = alt ? prim : nsec;
+	if (alt) {
+		LIMIT(term.c.x, 0, col - 1);
+		LIMIT(term.c.y, 0, row - 1);
+	}
+}
+
 void
 tresize(int col, int row)
 {
 	int i;
-	int minrow = MIN(row, term.row);
-	int mincol = MIN(col, term.col);
 	int *bp;
-	TCursor c;
 
 	if (col < 1 || row < 1) {
 		fprintf(stderr,
@@ -2591,71 +3300,39 @@ tresize(int col, int row)
 		return;
 	}
 
-	/*
-	 * slide screen to keep cursor where we expect it -
-	 * tscrollup would work here, but we can optimize to
-	 * memmove because we're freeing the earlier lines
-	 */
-	for (i = 0; i <= term.c.y - row; i++) {
-		free(term.line[i]);
-		free(term.alt[i]);
-	}
-	/* ensure that both src and dst are not NULL */
-	if (i > 0) {
-		memmove(term.line, term.line + i, row * sizeof(Line));
-		memmove(term.alt, term.alt + i, row * sizeof(Line));
-	}
-	for (i += row; i < term.row; i++) {
-		free(term.line[i]);
-		free(term.alt[i]);
+	if (!term.line) {
+		term.line = xmalloc(row * sizeof(Line));
+		term.alt  = xmalloc(row * sizeof(Line));
+		for (i = 0; i < row; i++) {
+			term.line[i] = newline(col);
+			term.alt[i] = newline(col);
+		}
+	} else if (col == term.col && row == term.row) {
+		return;
+	} else {
+		treflow(col, row);
 	}
 
-	/* resize to new height */
-	term.line = xrealloc(term.line, row * sizeof(Line));
-	term.alt  = xrealloc(term.alt,  row * sizeof(Line));
 	term.dirty = xrealloc(term.dirty, row * sizeof(*term.dirty));
 	term.tabs = xrealloc(term.tabs, col * sizeof(*term.tabs));
 
-	/* resize each row to new width, zero-pad if needed */
-	for (i = 0; i < minrow; i++) {
-		term.line[i] = xrealloc(term.line[i], col * sizeof(Glyph));
-		term.alt[i]  = xrealloc(term.alt[i],  col * sizeof(Glyph));
-	}
+	/* urxvt resets the tab stops on resize */
+	for (bp = term.tabs, i = 0; i < col; i++)
+		bp[i] = i % tabspaces == 0;
 
-	/* allocate any new rows */
-	for (/* i = minrow */; i < row; i++) {
-		term.line[i] = xmalloc(col * sizeof(Glyph));
-		term.alt[i] = xmalloc(col * sizeof(Glyph));
-	}
-	if (col > term.col) {
-		bp = term.tabs + term.col;
-
-		memset(bp, 0, sizeof(*term.tabs) * (col - term.col));
-		while (--bp > term.tabs && !*bp)
-			/* nothing */ ;
-		for (bp += tabspaces; bp < term.tabs + col; bp += tabspaces)
-			*bp = 1;
-	}
 	/* update terminal size */
 	term.col = col;
 	term.row = row;
+	term.scr = 0;
 	/* reset scrolling region */
 	tsetscroll(0, row-1);
 	/* make use of the LIMIT in tmoveto */
-	tmoveto(term.c.x, term.c.y);
-	/* Clearing both screens (it makes dirty all lines) */
-	c = term.c;
-	for (i = 0; i < 2; i++) {
-		if (mincol < col && 0 < minrow) {
-			tclearregion(mincol, 0, col - 1, minrow - 1);
-		}
-		if (0 < col && minrow < row) {
-			tclearregion(0, minrow, col - 1, row - 1);
-		}
-		tswapscreen();
-		tcursor(CURSOR_LOAD);
-	}
-	term.c = c;
+	term.c.state &= ~CURSOR_WRAPNEXT;
+	LIMIT(term.c.x, 0, col - 1);
+	LIMIT(term.c.y, 0, row - 1);
+	selclear();
+	textreset();
+	tfulldirt();
 }
 
 void
@@ -2667,40 +3344,74 @@ resettitle(void)
 void
 drawregion(int x1, int y1, int x2, int y2)
 {
+	static Line buf;
+	static int bufsiz;
 	int y;
+
+	if (bufsiz < term.col) {
+		bufsiz = term.col;
+		buf = xrealloc(buf, bufsiz * sizeof(Glyph));
+	}
 
 	for (y = y1; y < y2; y++) {
 		if (!term.dirty[y])
 			continue;
 
 		term.dirty[y] = 0;
-		xdrawline(term.line[y], x1, y, x2);
+		memcpy(buf, VLINE(y), term.col * sizeof(Glyph));
+		extdecorate(buf, y);
+		xdrawline(buf, x1, y, x2);
 	}
 }
 
 void
 draw(void)
 {
-	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy;
+	static Line buf;
+	static int bufsiz;
+	int cx, cy, ocx = term.ocx, ocy = term.ocy, vis, cw;
 
 	if (!xstartdraw())
 		return;
 
-	/* adjust cursor position */
-	LIMIT(term.ocx, 0, term.col-1);
-	LIMIT(term.ocy, 0, term.row-1);
-	if (term.ocx > 0 && (term.line[term.ocy][term.ocx].mode & ATTR_WDUMMY))
-		term.ocx--;
-	if (cx > 0 && (term.line[term.c.y][cx].mode & ATTR_WDUMMY))
-		cx--;
+	if (term.scr || extactive())
+		tfulldirt();
+
+	/* the old cursor position is redrawn without the cursor */
+	if (BETWEEN(term.ocy, 0, term.row - 1))
+		term.dirty[term.ocy] = 1;
+
+	vis = extcursor(&cx, &cy);
+	if (vis) {
+		if (cx > 0 && (VLINE(cy)[cx].mode & ATTR_WDUMMY))
+			cx--;
+		/* like urxvt, the cursor covers a whole stored tab */
+		while (cx > 0 && (VLINE(cy)[cx].mode & ATTR_TABPAD))
+			cx--;
+		for (cw = 1; cx + cw < term.col &&
+		     (VLINE(cy)[cx + cw].mode & ATTR_TABPAD); cw++)
+			;
+		xsetcursorcells(VLINE(cy)[cx].u == '\t' ? cw : 0);
+		term.dirty[cy] = 1;
+	}
 
 	drawregion(0, 0, term.col, term.row);
-	xdrawcursor(cx, term.c.y, term.line[term.c.y][cx],
-			term.ocx, term.ocy, term.line[term.ocy][term.ocx]);
-	term.ocx = cx;
-	term.ocy = term.c.y;
+
+	if (vis) {
+		if (bufsiz < term.col) {
+			bufsiz = term.col;
+			buf = xrealloc(buf, bufsiz * sizeof(Glyph));
+		}
+		memcpy(buf, VLINE(cy), term.col * sizeof(Glyph));
+		extdecorate(buf, cy);
+		xdrawcursor(cx, cy, buf[cx], cx, cy, buf[cx]);
+		term.ocx = cx;
+		term.ocy = cy;
+	} else {
+		term.ocx = term.ocy = -1;
+	}
 	xfinishdraw();
-	if (ocx != term.ocx || ocy != term.ocy)
+	if (vis && (ocx != term.ocx || ocy != term.ocy))
 		xximspot(term.ocx, term.ocy);
 }
 
@@ -2710,3 +3421,5 @@ redraw(void)
 	tfulldirt();
 	draw();
 }
+
+#include "ext.c"

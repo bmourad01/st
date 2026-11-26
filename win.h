@@ -19,6 +19,8 @@ enum win_mode {
 	MODE_MOUSEMANY   = 1 << 15,
 	MODE_BRCKTPASTE  = 1 << 16,
 	MODE_NUMLOCK     = 1 << 17,
+	MODE_MOUSEURXVT  = 1 << 18,
+	MODE_MOUSEUTF8   = 1 << 19,
 	MODE_MOUSE       = MODE_MOUSEBTN|MODE_MOUSEMOTION|MODE_MOUSEX10\
 	                  |MODE_MOUSEMANY,
 };
@@ -39,3 +41,7 @@ void xsetpointermotion(int);
 void xsetsel(char *);
 int xstartdraw(void);
 void xximspot(int, int);
+int xgetmode(void);
+void xsetcursorcells(int);
+void xsetclipboard(char *);
+void xpasteprimary(void);

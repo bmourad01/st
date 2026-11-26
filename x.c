@@ -1,5 +1,9 @@
 /* See LICENSE for license details. */
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <strings.h>
+#include <wchar.h>
 #include <math.h>
 #include <limits.h>
 #include <locale.h>
@@ -14,6 +18,7 @@
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
 #include <X11/XKBlib.h>
+#include <X11/Xresource.h>
 
 char *argv0;
 #include "arg.h"
@@ -50,15 +55,32 @@ typedef struct {
 #define XK_NO_MOD     0
 #define XK_SWITCH_MOD (1<<13|1<<14)
 
+#define KBUFSZ        512
+#define MATCHERMETA   (1 << 15) /* replaced by the real Meta mask */
+#define LIMIT_RET(x, a, b)	((x) < (a) ? (a) : (x) > (b) ? (b) : (x))
+
+/* urxvt perl extensions that have a C implementation here */
+enum {
+	EXT_SELECTION    = 1 << 0,
+	EXT_READLINE     = 1 << 1,
+	EXT_SEARCHABLE   = 1 << 2,
+	EXT_CONFIRMPASTE = 1 << 3,
+	EXT_MATCHER      = 1 << 4,
+	EXT_RESIZEFONT   = 1 << 5,
+	EXT_KBDSELECT    = 1 << 6,
+	EXT_OPTIONPOPUP  = 1 << 7,
+	EXT_SELPOPUP     = 1 << 8,
+};
+
 /* function definitions used in config.h */
 static void clipcopy(const Arg *);
 static void clippaste(const Arg *);
 static void numlock(const Arg *);
 static void selpaste(const Arg *);
-static void zoom(const Arg *);
-static void zoomabs(const Arg *);
-static void zoomreset(const Arg *);
 static void ttysend(const Arg *);
+static int extenabled(int);
+static void resizefont(const char *);
+void ttywriteuser(const char *, size_t);
 
 /* config.h for applying patches and the configuration. */
 #include "config.h"
@@ -107,6 +129,8 @@ typedef struct {
 	int isfixed; /* is fixed geometry? */
 	int l, t; /* left and top offset */
 	int gm; /* geometry mask */
+	int depth; /* bit depth */
+	uint metamask, numlockmask, level3mask; /* rxvt_term::get_ourmods */
 } XWindow;
 
 typedef struct {
@@ -141,8 +165,15 @@ typedef struct {
 } DC;
 
 static inline ushort sixd_to_16bit(int);
+static int glyphoffset(XftFont *, FT_UInt, float);
+static void xdrawbuiltin(const Glyph *, int, int, int, Color *);
+
+/* how a cell is drawn, per cell of the run being drawn */
+enum { CELL_FONT, CELL_SPACE, CELL_RECT, CELL_LINEDRAW };
+static uchar *cellkind;
 static int xmakeglyphfontspecs(XftGlyphFontSpec *, const Glyph *, int, int, int);
-static void xdrawglyphfontspecs(const XftGlyphFontSpec *, Glyph, int, int, int);
+static void xdrawglyphfontspecs(const XftGlyphFontSpec *, Glyph, int, int, int,
+                                const Glyph *, int);
 static void xdrawglyph(Glyph, int, int);
 static void xclear(int, int, int, int);
 static int xgeommasktogravity(int);
@@ -156,23 +187,21 @@ static void xresize(int, int);
 static void xhints(void);
 static int xloadcolor(int, const char *, Color *);
 static int xloadfont(Font *, FcPattern *);
-static void xloadfonts(const char *, double);
+static void xloadfonts(const char *);
 static void xunloadfont(Font *);
 static void xunloadfonts(void);
 static void xsetenv(void);
+static void xsetalpha(void);
 static void xseturgency(int);
-static int evcol(XEvent *);
-static int evrow(XEvent *);
 
 static void expose(XEvent *);
 static void visibility(XEvent *);
 static void unmap(XEvent *);
 static void kpress(XEvent *);
+static void krelease(XEvent *);
 static void cmessage(XEvent *);
 static void resize(XEvent *);
 static void focus(XEvent *);
-static uint buttonmask(uint);
-static int mouseaction(XEvent *, uint);
 static void brelease(XEvent *);
 static void bpress(XEvent *);
 static void bmotion(XEvent *);
@@ -181,9 +210,7 @@ static void selnotify(XEvent *);
 static void selclear_(XEvent *);
 static void selrequest(XEvent *);
 static void setsel(char *, Time);
-static void mousesel(XEvent *, int);
 static void mousereport(XEvent *);
-static char *kmap(KeySym, uint);
 static int match(uint, uint);
 
 static void run(void);
@@ -191,6 +218,7 @@ static void usage(void);
 
 static void (*handler[LASTEvent])(XEvent *) = {
 	[KeyPress] = kpress,
+	[KeyRelease] = krelease,
 	[ClientMessage] = cmessage,
 	[ConfigureNotify] = resize,
 	[VisibilityNotify] = visibility,
@@ -205,7 +233,7 @@ static void (*handler[LASTEvent])(XEvent *) = {
  * Uncomment if you want the selection to disappear when you select something
  * different in another window.
  */
-/*	[SelectionClear] = selclear_, */
+	[SelectionClear] = selclear_,
 	[SelectionNotify] = selnotify,
 /*
  * PropertyNotify is only turned on when there is some INCR transfer happening
@@ -239,9 +267,10 @@ typedef struct {
 static Fontcache *frc = NULL;
 static int frclen = 0;
 static int frccap = 0;
-static char *usedfont = NULL;
-static double usedfontsize = 0;
-static double defaultfontsize = 0;
+static char *fontres = NULL;        /* the urxvt font resource */
+static char *fontresdefault = NULL; /* for resize-font:reset */
+static struct timespec fontovtimer; /* resize-font:show timeout */
+static int timerfired;
 
 static char *opt_class = NULL;
 static char **opt_cmd  = NULL;
@@ -251,18 +280,17 @@ static char *opt_io    = NULL;
 static char *opt_line  = NULL;
 static char *opt_name  = NULL;
 static char *opt_title = NULL;
+static char *opt_geometry = NULL;
 
-static uint buttons; /* bit field of pressed buttons */
 
 void
 clipcopy(const Arg *dummy)
 {
 	Atom clipboard;
 
-	free(xsel.clipboard);
-	xsel.clipboard = NULL;
-
+	/* urxvt: only if there is a selection, otherwise leave it alone */
 	if (xsel.primary != NULL) {
+		free(xsel.clipboard);
 		xsel.clipboard = xstrdup(xsel.primary);
 		clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
 		XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
@@ -293,213 +321,505 @@ numlock(const Arg *dummy)
 }
 
 void
-zoom(const Arg *arg)
-{
-	Arg larg;
-
-	larg.f = usedfontsize + arg->f;
-	zoomabs(&larg);
-}
-
-void
-zoomabs(const Arg *arg)
-{
-	xunloadfonts();
-	xloadfonts(usedfont, arg->f);
-	cresize(0, 0);
-	redraw();
-	xhints();
-}
-
-void
-zoomreset(const Arg *arg)
-{
-	Arg larg;
-
-	if (defaultfontsize > 0) {
-		larg.f = defaultfontsize;
-		zoomabs(&larg);
-	}
-}
-
-void
 ttysend(const Arg *arg)
 {
 	ttywrite(arg->s, strlen(arg->s), 1);
 }
 
-int
-evcol(XEvent *e)
+static struct timespec
+tsadd(struct timespec t, double ms)
 {
-	int x = e->xbutton.x - borderpx;
-	LIMIT(x, 0, win.tw - 1);
-	return x / win.cw;
+	t.tv_sec += (long)(ms / 1000);
+	t.tv_nsec += (long)((ms - 1000 * (long)(ms / 1000)) * 1E6);
+	if (t.tv_nsec >= 1000000000L) {
+		t.tv_sec++;
+		t.tv_nsec -= 1000000000L;
+	}
+	return t;
 }
 
-int
-evrow(XEvent *e)
+static int
+timeractive(struct timespec t)
 {
-	int y = e->xbutton.y - borderpx;
-	LIMIT(y, 0, win.th - 1);
-	return y / win.ch;
+	return t.tv_sec || t.tv_nsec;
 }
 
-void
-mousesel(XEvent *e, int done)
-{
-	int type, seltype = SEL_REGULAR;
-	uint state = e->xbutton.state & ~(Button1Mask | forcemousemod);
+static int extensions;
 
-	for (type = 1; type < LEN(selmasks); ++type) {
-		if (match(selmasks[type], state)) {
-			seltype = type;
-			break;
+int
+extenabled(int ext)
+{
+	return (extensions & ext) != 0;
+}
+
+/* st's own keyboard shortcuts from config.h */
+static int
+shortcut(KeySym ksym, uint state)
+{
+	Shortcut *bp;
+
+	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
+		if (bp->func && ksym == bp->keysym && match(bp->mod, state)) {
+			bp->func(&(bp->arg));
+			return 1;
 		}
 	}
-	selextend(evcol(e), evrow(e), seltype, done);
-	if (done)
-		setsel(getsel(), e->xbutton.time);
+	return 0;
+}
+
+/* rxvt_term::get_ourmods */
+static void
+getourmods(void)
+{
+	static const uint masks[] = {
+		Mod1Mask, Mod2Mask, Mod3Mask, Mod4Mask, Mod5Mask
+	};
+	XModifierKeymap *map;
+	KeyCode *kc;
+	KeySym sym;
+	int i, j, k, realmeta = 0, realalt = 0, requested = 0;
+	const char *cm;
+
+	if (modifier && strlen(modifier) == 4 && !strncasecmp(modifier, "mod", 3) &&
+	    BETWEEN(modifier[3], '1', '5'))
+		requested = modifier[3] - '0';
+
+	map = XGetModifierMapping(xw.dpy);
+	kc = map->modifiermap;
+	for (i = 1; i < 6; i++) {
+		k = (i + 2) * map->max_keypermod; /* skip shift/lock/control */
+		for (j = map->max_keypermod; j--; k++) {
+			if (kc[k] == 0)
+				break;
+			sym = XkbKeycodeToKeysym(xw.dpy, kc[k], 0, 0);
+			switch (sym) {
+			case XK_Num_Lock:
+				xw.numlockmask = masks[i - 1];
+				continue;
+			case XK_ISO_Level3_Shift:
+				xw.level3mask = masks[i - 1];
+				continue;
+			case XK_Meta_L: case XK_Meta_R:
+				cm = "meta";
+				realmeta = i;
+				break;
+			case XK_Alt_L: case XK_Alt_R:
+				cm = "alt";
+				realalt = i;
+				break;
+			case XK_Super_L: case XK_Super_R:
+				cm = "super";
+				break;
+			case XK_Hyper_L: case XK_Hyper_R:
+				cm = "hyper";
+				break;
+			default:
+				continue;
+			}
+			if (modifier && !strncasecmp(modifier, cm, strlen(cm)))
+				requested = i;
+		}
+	}
+	XFreeModifiermap(map);
+
+	i = requested ? requested : realmeta ? realmeta : realalt ? realalt : 0;
+	xw.metamask = i ? masks[i - 1] : Mod1Mask;
+}
+
+/* ------------------------------------------------------------------ */
+/* mouse, ported from rxvt-unicode (command.C)                          */
+/* ------------------------------------------------------------------ */
+
+static struct {
+	int clicks;
+	uint button;
+	Time time;
+	uint state;
+} mev = { 0, AnyButton, 0, 0 };
+static int bypasskeystate;
+static int mouserow = -1, mousecol = -1;
+
+static struct {
+	int active;
+	int lines;
+	int x, y, state;
+	struct timespec next;
+} selscroll;
+
+static struct {
+	int speed;
+	struct timespec next;
+} slipwheel;
+
+static int
+evcolx(int x)
+{
+	x -= borderpx;
+	return x < 0 ? -1 : x / win.cw; /* Pixel2Col */
+}
+
+static int
+evrowy(int y)
+{
+	y -= borderpx;
+	return y < 0 ? -1 : y / win.ch; /* Pixel2Row */
 }
 
 void
 mousereport(XEvent *e)
 {
-	int len, btn, code;
-	int x = evcol(e), y = evrow(e);
-	int state = e->xbutton.state;
-	char buf[40];
-	static int ox, oy;
+	int buttonnumber, state = 0, x, y, code, len, release;
+	char buf[64];
+
+	release = e->type == ButtonRelease;
+	x = 1 + LIMIT_RET(evcolx(e->xbutton.x), 0, tiscols() - 1);
+	y = 1 + LIMIT_RET(evrowy(e->xbutton.y), 0, tisrows() - 1);
 
 	if (e->type == MotionNotify) {
-		if (x == ox && y == oy)
+		if (x == mouserow && y == mousecol)
 			return;
-		if (!IS_SET(MODE_MOUSEMOTION) && !IS_SET(MODE_MOUSEMANY))
-			return;
-		/* MODE_MOUSEMOTION: no reporting if no button is pressed */
-		if (IS_SET(MODE_MOUSEMOTION) && buttons == 0)
-			return;
-		/* Set btn to lowest-numbered pressed button, or 12 if no
-		 * buttons are pressed. */
-		for (btn = 1; btn <= 11 && !(buttons & (1<<(btn-1))); btn++)
-			;
-		code = 32;
+		mouserow = x;
+		mousecol = y;
+		state += 32;
+	}
+
+	if (mev.button == AnyButton) {
+		buttonnumber = 3;
 	} else {
-		btn = e->xbutton.button;
-		/* Only buttons 1 through 11 can be encoded */
-		if (btn < 1 || btn > 11)
+		buttonnumber = mev.button - Button1;
+		if (buttonnumber > 10)
 			return;
-		if (e->type == ButtonRelease) {
-			/* MODE_MOUSEX10: no button release reporting */
-			if (IS_SET(MODE_MOUSEX10))
-				return;
-			/* Don't send release events for the scroll wheel */
-			if (btn == 4 || btn == 5)
-				return;
-		}
-		code = 0;
+		else if (buttonnumber >= 7)
+			buttonnumber += 128 - 7;
+		else if (buttonnumber >= 3)
+			buttonnumber += 64 - 3;
 	}
 
-	ox = x;
-	oy = y;
-
-	/* Encode btn into code. If no button is pressed for a motion event in
-	 * MODE_MOUSEMANY, then encode it as a release. */
-	if ((!IS_SET(MODE_MOUSESGR) && e->type == ButtonRelease) || btn == 12)
-		code += 3;
-	else if (btn >= 8)
-		code += 128 + btn - 8;
-	else if (btn >= 4)
-		code += 64 + btn - 4;
-	else
-		code += btn - 1;
-
-	if (!IS_SET(MODE_MOUSEX10)) {
-		code += ((state & ShiftMask  ) ?  4 : 0)
-		      + ((state & Mod1Mask   ) ?  8 : 0) /* meta key: alt */
-		      + ((state & ControlMask) ? 16 : 0);
+	if (IS_SET(MODE_MOUSEX10)) {
+		/* do not report ButtonRelease, no state info allowed */
+		if (release)
+			return;
+	} else {
+		state += ((mev.state & ShiftMask) ? 4 : 0)
+		       + ((mev.state & xw.metamask) ? 8 : 0)
+		       + ((mev.state & ControlMask) ? 16 : 0);
 	}
+
+	code = 32 + (release ? 3 : buttonnumber) + state;
 
 	if (IS_SET(MODE_MOUSESGR)) {
 		len = snprintf(buf, sizeof(buf), "\033[<%d;%d;%d%c",
-				code, x+1, y+1,
-				e->type == ButtonRelease ? 'm' : 'M');
-	} else if (x < 223 && y < 223) {
-		len = snprintf(buf, sizeof(buf), "\033[M%c%c%c",
-				32+code, 32+x+1, 32+y+1);
+		               buttonnumber + state, x, y, release ? 'm' : 'M');
+	} else if (IS_SET(MODE_MOUSEURXVT)) {
+		len = snprintf(buf, sizeof(buf), "\033[%d;%d;%dM", code, x, y);
+	} else if (IS_SET(MODE_MOUSEUTF8)) {
+		len = snprintf(buf, sizeof(buf), "\033[M");
+		if (code < 128) {
+			buf[len++] = code;
+		} else {
+			buf[len++] = 0xc0 + (code >> 6);
+			buf[len++] = 0x80 + (code & 0x3f);
+		}
+		len += utf8encode(32 + x, buf + len);
+		len += utf8encode(32 + y, buf + len);
 	} else {
-		return;
+		len = snprintf(buf, sizeof(buf), "\033[M%c%c%c",
+		               code, (char)(32 + x), (char)(32 + y));
 	}
 
 	ttywrite(buf, len, 0);
 }
 
-uint
-buttonmask(uint button)
+static int
+inwindow(int x, int y)
 {
-	return button == Button1 ? Button1Mask
-	     : button == Button2 ? Button2Mask
-	     : button == Button3 ? Button3Mask
-	     : button == Button4 ? Button4Mask
-	     : button == Button5 ? Button5Mask
-	     : 0;
+	return BETWEEN(x, 0, win.w - 1) && BETWEEN(y, 0, win.h - 1);
 }
 
-int
-mouseaction(XEvent *e, uint release)
+static int
+mousecol_(XEvent *e)
 {
-	MouseShortcut *ms;
+	return LIMIT_RET(evcolx(e->xbutton.x), 0, tiscols());
+}
 
-	/* ignore Button<N>mask for Button<N> - it's set on release */
-	uint state = e->xbutton.state & ~buttonmask(e->xbutton.button);
-
-	for (ms = mshortcuts; ms < mshortcuts + LEN(mshortcuts); ms++) {
-		if (ms->release == release &&
-		    ms->button == e->xbutton.button &&
-		    (match(ms->mod, state) ||  /* exact or forced */
-		     match(ms->mod, state & ~forcemousemod))) {
-			ms->func(&(ms->arg));
-			return 1;
-		}
-	}
-
-	return 0;
+static int
+mouserow_(XEvent *e)
+{
+	return LIMIT_RET(evrowy(e->xbutton.y), 0, tisrows() - 1);
 }
 
 void
 bpress(XEvent *e)
 {
-	int btn = e->xbutton.button;
-	struct timespec now;
-	int snap;
+	XButtonEvent *ev = &e->xbutton;
+	int reportmode = 0, clickintime, col, row, rect;
+	uint mods = ShiftMask|ControlMask|xw.metamask|xw.level3mask;
 
-	if (1 <= btn && btn <= 11)
-		buttons |= 1 << (btn-1);
+	bypasskeystate = ev->state & (xw.metamask | ShiftMask);
+	if (!bypasskeystate)
+		reportmode = IS_SET(MODE_MOUSE);
 
-	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
+	col = LIMIT_RET(evcolx(ev->x), 0, tiscols() - 1);
+	row = mouserow_(e);
+
+	/* HOOK_BUTTON_PRESS: matcher, readline */
+	if (matcherpress(ev->button, ev->state, col, row))
+		return;
+	if (ev->button == Button1 && (ev->state & mods) == ShiftMask &&
+	    readlineclick(col, row))
+		return;
+
+	clickintime = ev->time - mev.time < multiclicktime;
+
+	if (reportmode) {
+		/* save the xbutton state (for ButtonRelease) */
+		mev.state = ev->state;
+		mev.button = ev->button;
 		mousereport(e);
+	} else {
+		if (ev->button != mev.button)
+			mev.clicks = 0;
+
+		switch (ev->button) {
+		case Button1:
+			/* allow meta + click to select rectangular areas */
+			rect = !!(ev->state & xw.metamask);
+
+			/* allow shift+left click to extend selection */
+			if ((ev->state & ShiftMask) && !IS_SET(MODE_MOUSE)) {
+				selsetrect(rect);
+				if (mev.button == Button1 && clickintime)
+					selrotate(mousecol_(e), row);
+				else
+					selextend(mousecol_(e), row, 1);
+			} else {
+				if (mev.button == Button1 && clickintime)
+					mev.clicks++;
+				else
+					mev.clicks = 1;
+				mev.clicks = selclick(mev.clicks, col, row, rect);
+			}
+			mev.button = Button1;
+			break;
+		case Button3:
+			if (mev.button == Button3 && clickintime)
+				selrotate(mousecol_(e), row);
+			else
+				selextend(mousecol_(e), row, 1);
+			mev.button = Button3;
+			break;
+		}
+	}
+
+	mev.time = ev->time;
+}
+
+void
+brelease(XEvent *e)
+{
+	XButtonEvent *ev = &e->xbutton;
+	int reportmode = 0, lines, row;
+	struct timespec now;
+
+	if (!bypasskeystate)
+		reportmode = IS_SET(MODE_MOUSE);
+
+	selscroll.active = 0;
+
+	row = mouserow_(e);
+
+	/* HOOK_BUTTON_RELEASE: matcher */
+	if (matcherrelease(ev->button, ev->state, LIMIT_RET(evcolx(ev->x), 0,
+	    tiscols() - 1), row))
+		return;
+
+	if (reportmode) {
+		/* don't report release of wheel "buttons" */
+		if (ev->button >= 4 && ev->button <= 7)
+			return;
+		mev.button = ev->button;
+		mousereport(e);
+		mev.button = AnyButton;
 		return;
 	}
 
-	if (mouseaction(e, 0))
+	/*
+	 * dumb hack to compensate for the failure of click-and-drag
+	 * when overriding mouse reporting
+	 */
+	if (IS_SET(MODE_MOUSE) && bypasskeystate && ev->button == Button1 &&
+	    mev.clicks <= 1)
+		selextend(mousecol_(e), row, 0);
+
+	switch (ev->button) {
+	case Button1:
+	case Button3:
+		if (selmakeready())
+			setsel(getsel(), ev->time);
+		break;
+	case Button2:
+		if (inwindow(ev->x, ev->y)) {
+			if (ev->state & xw.metamask)
+				clippaste(NULL);
+			else
+				selpaste(NULL);
+		}
+		break;
+	case Button4:
+	case Button5:
+		if (ev->state & ShiftMask)
+			lines = 1;
+		else if (mousewheelscrollpage)
+			lines = tisrows() - 1;
+		else
+			lines = 5;
+		lines = ev->button == Button4 ? lines : -lines;
+
+		if (secondarywheel && tisaltscreen()) {
+			/* secondaryWheel: cursor keys on the alternate screen */
+			lines = abs(lines);
+			while (lines--)
+				ttywrite(ev->button == Button4 ?
+				         (IS_SET(MODE_APPCURSOR) ? "\033OA" : "\033[A") :
+				         (IS_SET(MODE_APPCURSOR) ? "\033OB" : "\033[B"),
+				         3, 0);
+		} else if (ev->state & ControlMask) {
+			/* MOUSE_SLIP_WHEELING */
+			slipwheel.speed += ev->button == Button4 ? 1 : -1;
+			LIMIT(slipwheel.speed, -tisrows(), tisrows());
+			if (!timeractive(slipwheel.next)) {
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				slipwheel.next = tsadd(now, 50);
+			}
+		} else {
+			kscroll(lines);
+		}
+		break;
+	}
+}
+
+void
+bmotion(XEvent *e)
+{
+	XButtonEvent *ev = &e->xbutton;
+	Window r, c;
+	int rx, ry, dist, row;
+	uint state;
+	struct timespec now;
+
+	if (!bypasskeystate &&
+	    ((IS_SET(MODE_MOUSEMOTION) &&
+	      (ev->state & (Button1Mask|Button2Mask|Button3Mask))) ||
+	     IS_SET(MODE_MOUSEMANY)))
+		mousereport(e);
+	if (IS_SET(MODE_MOUSE) && !bypasskeystate)
 		return;
 
-	if (btn == Button1) {
-		/*
-		 * If the user clicks below predefined timeouts specific
-		 * snapping behaviour is exposed.
-		 */
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (TIMEDIFF(now, xsel.tclick2) <= tripleclicktimeout) {
-			snap = SNAP_LINE;
-		} else if (TIMEDIFF(now, xsel.tclick1) <= doubleclicktimeout) {
-			snap = SNAP_WORD;
-		} else {
-			snap = 0;
-		}
-		xsel.tclick2 = xsel.tclick1;
-		xsel.tclick1 = now;
+	if (matcherpending())
+		return;
 
-		selstart(evcol(e), evrow(e), snap);
+	if (!(ev->state & (Button1Mask | Button3Mask)))
+		return;
+
+	while (XCheckTypedWindowEvent(xw.dpy, xw.win, MotionNotify, e))
+		;
+	XQueryPointer(xw.dpy, xw.win, &r, &c, &rx, &ry, &ev->x, &ev->y, &state);
+	ev->state = state;
+
+	row = LIMIT_RET(evrowy(ev->y), 0, tisrows() - 1);
+	selextend(mousecol_(e), row, ev->state & Button3Mask ? 2 : 0);
+
+	/* SELECTION_SCROLLING */
+	if (ev->y < borderpx || evrowy(ev->y) > tisrows() - 1) {
+		if (!selscroll.active) {
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			selscroll.next = tsadd(now, 330);
+			selscroll.active = 1;
+		}
+		selscroll.x = ev->x;
+		selscroll.y = ev->y;
+		selscroll.state = (ev->state & Button3Mask) ? 2 : 0;
+
+		if (ev->y < borderpx)
+			dist = borderpx - ev->y;
+		else
+			dist = ev->y - (borderpx + win.th);
+		selscroll.lines = MIN(dist / win.ch / 3 + 1, 8);
+		if (ev->y >= borderpx)
+			selscroll.lines = -selscroll.lines;
+	} else {
+		selscroll.active = 0;
+	}
+}
+
+/* the timers of the urxvt event loop, returns the ms until the next one */
+static double
+runtimers(struct timespec now)
+{
+	double timeout = -1, t;
+	int row;
+
+	if (selscroll.active) {
+		if ((t = TIMEDIFF(selscroll.next, now)) <= 0) {
+			timerfired = 1;
+			if (kscroll(selscroll.lines)) {
+				row = LIMIT_RET(evrowy(selscroll.y), 0, tisrows() - 1);
+				selextend(LIMIT_RET(evcolx(selscroll.x), 0, tiscols()),
+				          row, selscroll.state);
+				selscroll.next = tsadd(now, 50);
+				t = 50;
+			} else {
+				selscroll.active = 0;
+				t = -1;
+			}
+		}
+		if (t >= 0 && (timeout < 0 || t < timeout))
+			timeout = t;
+	}
+
+	if (timeractive(slipwheel.next)) {
+		if ((t = TIMEDIFF(slipwheel.next, now)) <= 0) {
+			timerfired = 1;
+			kscroll(slipwheel.speed);
+			if (tscrolloffset() == thistlen() || tscrolloffset() == 0 ||
+			    slipwheel.speed == 0) {
+				slipwheel.speed = 0;
+				slipwheel.next = (struct timespec){0};
+				t = -1;
+			} else {
+				slipwheel.next = tsadd(now, 50);
+				t = 50;
+			}
+		}
+		if (t >= 0 && (timeout < 0 || t < timeout))
+			timeout = t;
+	}
+
+	if (timeractive(fontovtimer)) {
+		if ((t = TIMEDIFF(fontovtimer, now)) <= 0) {
+			timerfired = 1;
+			fontoverlay(NULL, NULL, 0);
+			fontovtimer = (struct timespec){0};
+			t = -1;
+		}
+		if (t >= 0 && (timeout < 0 || t < timeout))
+			timeout = t;
+	}
+
+	return timeout;
+}
+
+void
+krelease(XEvent *ev)
+{
+	XKeyEvent *e = &ev->xkey;
+	KeySym keysym = XLookupKeysym(e, e->state & ShiftMask ? 1 : 0);
+
+	/* MOUSE_SLIP_WHEELING */
+	if (!(e->state & ControlMask)) {
+		slipwheel.next = (struct timespec){0};
+	} else if (keysym == XK_Control_L || keysym == XK_Control_R) {
+		slipwheel.speed = 0;
 	}
 }
 
@@ -517,13 +837,26 @@ propnotify(XEvent *e)
 	}
 }
 
+/* rxvt_term::paste: the tt_paste hook (confirm-paste), then tt_paste */
+static void
+paste(const char *data, size_t len)
+{
+	if (confirmpaste(data, len))
+		return;
+	ttypaste(data, len);
+}
+
 void
 selnotify(XEvent *e)
 {
+	static char *buf;
+	static size_t buflen;
+	static int incr;
 	ulong nitems, ofs, rem;
 	int format;
-	uchar *data, *last, *repl;
+	uchar *data;
 	Atom type, incratom, property = None;
+	size_t n;
 
 	incratom = XInternAtom(xw.dpy, "INCR", 0);
 
@@ -555,6 +888,7 @@ selnotify(XEvent *e)
 			MODBIT(xw.attrs.event_mask, 0, PropertyChangeMask);
 			XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask,
 					&xw.attrs);
+			incr = 0;
 		}
 
 		if (type == incratom) {
@@ -566,32 +900,21 @@ selnotify(XEvent *e)
 			MODBIT(xw.attrs.event_mask, 1, PropertyChangeMask);
 			XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask,
 					&xw.attrs);
+			incr = 1;
 
 			/*
 			 * Deleting the property is the transfer start signal.
 			 */
 			XDeleteProperty(xw.dpy, xw.win, (int)property);
+			XFree(data);
 			continue;
 		}
 
-		/*
-		 * As seen in getsel:
-		 * Line endings are inconsistent in the terminal and GUI world
-		 * copy and pasting. When receiving some selection data,
-		 * replace all '\n' with '\r'.
-		 * FIXME: Fix the computer world.
-		 */
-		repl = data;
-		last = data + nitems * format / 8;
-		while ((repl = memchr(repl, '\n', last - repl))) {
-			*repl++ = '\r';
-		}
-
-		if (IS_SET(MODE_BRCKTPASTE) && ofs == 0)
-			ttywrite("\033[200~", 6, 0);
-		ttywrite((char *)data, nitems * format / 8, 1);
-		if (IS_SET(MODE_BRCKTPASTE) && rem == 0)
-			ttywrite("\033[201~", 6, 0);
+		/* collect the whole paste, the extensions want to see it */
+		n = nitems * format / 8;
+		buf = xrealloc(buf, buflen + n + 1);
+		memcpy(buf + buflen, data, n);
+		buflen += n;
 		XFree(data);
 		/* number of 32-bit chunks returned */
 		ofs += nitems * format / 32;
@@ -602,6 +925,14 @@ selnotify(XEvent *e)
 	 * next data chunk in the property.
 	 */
 	XDeleteProperty(xw.dpy, xw.win, (int)property);
+
+	if (!incr) {
+		if (buflen)
+			paste(buf, buflen);
+		free(buf);
+		buf = NULL;
+		buflen = 0;
+	}
 }
 
 void
@@ -611,9 +942,40 @@ xclipcopy(void)
 }
 
 void
+xsetclipboard(char *str)
+{
+	Atom clipboard;
+
+	free(xsel.clipboard);
+	xsel.clipboard = str;
+	clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
+	XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
+}
+
+void
+xpasteprimary(void)
+{
+	selpaste(NULL);
+}
+
+int
+xgetmode(void)
+{
+	return win.mode;
+}
+
+void
 selclear_(XEvent *e)
 {
-	selclear();
+	/* rxvt_term::selection_clear: somebody else owns the selection now */
+	if (e->xselectionclear.selection == XA_PRIMARY) {
+		free(xsel.primary);
+		xsel.primary = NULL;
+		selhide();
+	} else {
+		free(xsel.clipboard);
+		xsel.clipboard = NULL;
+	}
 }
 
 void
@@ -684,44 +1046,17 @@ setsel(char *str, Time t)
 	xsel.primary = str;
 
 	XSetSelectionOwner(xw.dpy, XA_PRIMARY, xw.win, t);
-	if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.win)
-		selclear();
+	if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.win) {
+		free(xsel.primary);
+		xsel.primary = NULL;
+		selhide();
+	}
 }
 
 void
 xsetsel(char *str)
 {
 	setsel(str, CurrentTime);
-}
-
-void
-brelease(XEvent *e)
-{
-	int btn = e->xbutton.button;
-
-	if (1 <= btn && btn <= 11)
-		buttons &= ~(1 << (btn-1));
-
-	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
-		mousereport(e);
-		return;
-	}
-
-	if (mouseaction(e, 1))
-		return;
-	if (btn == Button1)
-		mousesel(e, 1);
-}
-
-void
-bmotion(XEvent *e)
-{
-	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
-		mousereport(e);
-		return;
-	}
-
-	mousesel(e, 0);
 }
 
 void
@@ -751,13 +1086,13 @@ xresize(int col, int row)
 	win.th = row * win.ch;
 
 	XFreePixmap(xw.dpy, xw.buf);
-	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h,
-			DefaultDepth(xw.dpy, xw.scr));
+	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
 	XftDrawChange(xw.draw, xw.buf);
 	xclear(0, 0, win.w, win.h);
 
 	/* resize to new width */
 	xw.specbuf = xrealloc(xw.specbuf, col * sizeof(GlyphFontSpec));
+	cellkind = xrealloc(cellkind, col + 2);
 }
 
 ushort
@@ -812,7 +1147,28 @@ xloadcols(void)
 			else
 				die("could not allocate color %d\n", i);
 		}
+	xsetalpha();
 	loaded = 1;
+}
+
+/* the [alpha] of the urxvt background colour, premultiplied */
+static void
+xsetalpha(void)
+{
+	Color *c = &dc.col[defaultbg];
+	XRenderColor rc;
+	double a;
+
+	if (xw.depth != 32 || bgalpha >= 1.0)
+		return;
+	a = bgalpha < 0 ? 0 : bgalpha;
+	rc.red = c->color.red * a;
+	rc.green = c->color.green * a;
+	rc.blue = c->color.blue * a;
+	rc.alpha = 0xffff * a;
+	XftColorFree(xw.dpy, xw.vis, xw.cmap, c);
+	XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &rc, c);
+	c->pixel = (c->pixel & 0x00FFFFFF) | ((ulong)(uchar)(0xff * a) << 24);
 }
 
 int
@@ -841,6 +1197,8 @@ xsetcolorname(int x, const char *name)
 
 	XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[x]);
 	dc.col[x] = ncolor;
+	if (x == defaultbg)
+		xsetalpha();
 
 	return 0;
 }
@@ -859,8 +1217,8 @@ xclear(int x1, int y1, int x2, int y2)
 void
 xhints(void)
 {
-	XClassHint class = {opt_name ? opt_name : termname,
-	                    opt_class ? opt_class : termname};
+	XClassHint class = {opt_name ? opt_name : "st",
+	                    opt_class ? opt_class : "St"};
 	XWMHints wm = {.flags = InputHint, .input = 1};
 	XSizeHints *sizeh;
 
@@ -907,14 +1265,106 @@ xgeommasktogravity(int mask)
 	return SouthEastGravity;
 }
 
+/* characters urxvt measures to find the cell size (rxvtfont.C) */
+static const FcChar32 extenttestchars[] = {
+	'0', '1', '8', 'a', 'd', 'x', 'm', 'y', 'g', 'W', 'X', '\'', '_',
+	0x00cd, 0x00d5, 0x0114, 0x0177, 0x0643,
+	0x304c, 0x672c,
+	0x1f600,
+};
+
+/*
+ * Font metrics like rxvt_font_xft::load: returns the cell width and the
+ * height including the ink of the test characters.
+ */
+static void
+xftmetrics(XftFont *f, int *width, int *height, int *glheight)
+{
+	XGlyphInfo g;
+	int i, w, wcw;
+
+	/*
+	 * Void Linux builds urxvt with font-width-fix.patch and
+	 * line-spacing-fix.patch: the advance width is used and the
+	 * line height comes from Xft.
+	 */
+	*width = 0;
+	*height = *glheight = MAX(f->ascent + f->descent, f->height);
+
+	for (i = 0; i < LEN(extenttestchars); i++) {
+		if (!XftCharExists(xw.dpy, f, extenttestchars[i]))
+			continue;
+		XftTextExtents32(xw.dpy, f, &extenttestchars[i], 1, &g);
+		w = g.xOff;
+		wcw = wcwidth(extenttestchars[i]);
+		if (wcw > 1)
+			w = w / wcw;
+		*width = MAX(*width, w);
+		*height = MAX(*height, g.height);
+		*glheight = MAX(*glheight, g.height - g.y);
+	}
+	if (!*width)
+		*width = f->max_advance_width;
+}
+
+/*
+ * Open a font, shrinking it until it fits into the cell height like urxvt
+ * does for all fonts but the first one.
+ */
+static XftFont *
+xftopenfit(FcPattern *match, int cellh)
+{
+	FcPattern *p;
+	XftFont *f;
+	int ftheight = 0, width, height, glheight;
+	FT_Face face;
+	int scalable;
+
+	for (;;) {
+		p = FcPatternDuplicate(match);
+		if (!(f = XftFontOpenPattern(xw.dpy, p))) {
+			FcPatternDestroy(p);
+			break;
+		}
+		scalable = 1;
+		if ((face = XftLockFace(f))) {
+			scalable = face->face_flags & FT_FACE_FLAG_SCALABLE;
+			XftUnlockFace(f);
+		}
+		xftmetrics(f, &width, &height, &glheight);
+		if (cellh <= 0 || (height <= cellh && glheight <= cellh) ||
+		    height <= 2 || !scalable)
+			break;
+
+		if (ftheight) {
+			/* take smaller steps near the end */
+			if (height > cellh + 1) ftheight++;
+			if (height > cellh + 2) ftheight++;
+			if (height > cellh + 3) ftheight++;
+			ftheight -= height - cellh;
+		} else {
+			ftheight = cellh - 1;
+		}
+		if (ftheight < 1) {
+			break;
+		}
+		XftFontClose(xw.dpy, f);
+		FcPatternDel(match, FC_PIXEL_SIZE);
+		FcPatternDel(match, FC_SIZE);
+		FcPatternAddInteger(match, FC_PIXEL_SIZE, ftheight);
+	}
+	FcPatternDestroy(match);
+	return f;
+}
+
 int
 xloadfont(Font *f, FcPattern *pattern)
 {
 	FcPattern *configured;
 	FcPattern *match;
 	FcResult result;
-	XGlyphInfo extents;
-	int wantattr, haveattr;
+	FcValue v;
+	int wantattr, haveattr, width, height, glheight;
 
 	/*
 	 * Manually configure instead of calling XftMatchFont
@@ -924,6 +1374,9 @@ xloadfont(Font *f, FcPattern *pattern)
 	configured = FcPatternDuplicate(pattern);
 	if (!configured)
 		return 1;
+
+	if (FcPatternGet(configured, FC_MINSPACE, 0, &v) != FcResultMatch)
+		FcPatternAddBool(configured, FC_MINSPACE, 1);
 
 	FcConfigSubstitute(NULL, configured, FcMatchPattern);
 	XftDefaultSubstitute(xw.dpy, xw.scr, configured);
@@ -949,7 +1402,6 @@ xloadfont(Font *f, FcPattern *pattern)
 		if ((XftPatternGetInteger(f->match->pattern, "slant", 0,
 		    &haveattr) != XftResultMatch) || haveattr < wantattr) {
 			f->badslant = 1;
-			fputs("font slant does not match\n", stderr);
 		}
 	}
 
@@ -958,13 +1410,8 @@ xloadfont(Font *f, FcPattern *pattern)
 		if ((XftPatternGetInteger(f->match->pattern, "weight", 0,
 		    &haveattr) != XftResultMatch) || haveattr != wantattr) {
 			f->badweight = 1;
-			fputs("font weight does not match\n", stderr);
 		}
 	}
-
-	XftTextExtentsUtf8(xw.dpy, f->match,
-		(const FcChar8 *) ascii_printable,
-		strlen(ascii_printable), &extents);
 
 	f->set = NULL;
 	f->pattern = configured;
@@ -974,80 +1421,143 @@ xloadfont(Font *f, FcPattern *pattern)
 	f->lbearing = 0;
 	f->rbearing = f->match->max_advance_width;
 
-	f->height = f->ascent + f->descent;
-	f->width = DIVCEIL(extents.xOff, strlen(ascii_printable));
+	xftmetrics(f->match, &width, &height, &glheight);
+	f->height = height;
+	f->width = width;
 
 	return 0;
 }
 
+/* split "xft:A:pixelsize=11, xft:B:size=11" into fontconfig names */
+static int
+parsefontlist(const char *res, char ***list)
+{
+	char *s = xstrdup(res), *tok, *p, *save = NULL;
+	int n = 0;
+
+	*list = NULL;
+	for (tok = strtok_r(s, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+		while (*tok == ' ' || *tok == '\t')
+			tok++;
+		for (p = tok + strlen(tok); p > tok && (p[-1] == ' ' || p[-1] == '\t'); )
+			*--p = '\0';
+		if (!strncmp(tok, "xft:", 4))
+			tok += 4;
+		if (!*tok)
+			continue;
+		*list = xrealloc(*list, (n + 1) * sizeof(char *));
+		(*list)[n++] = xstrdup(tok);
+	}
+	free(s);
+	return n;
+}
+
+static FcPattern *
+fontpattern(const char *name)
+{
+	if (name[0] == '-')
+		return XftXlfdParse(name, False, False);
+	return FcNameParse((const FcChar8 *)name);
+}
+
+/* the other fonts of the urxvt font list are tried before fontconfig */
+static void
+xloadsparefonts(char **list, int n)
+{
+	static const struct { int flags, weight, slant; } styles[] = {
+		{ FRC_NORMAL,     -1,             -1 },
+		{ FRC_ITALIC,     -1,             FC_SLANT_ITALIC },
+		{ FRC_BOLD,       FC_WEIGHT_BOLD, -1 },
+		{ FRC_ITALICBOLD, FC_WEIGHT_BOLD, FC_SLANT_ITALIC },
+	};
+	FcPattern *pattern, *match;
+	FcResult result;
+	FcValue v;
+	XftFont *f;
+	int i, s;
+
+	for (i = 0; i < n; i++) {
+		for (s = 0; s < LEN(styles); s++) {
+			if (!(pattern = fontpattern(list[i])))
+				continue;
+			if (FcPatternGet(pattern, FC_PIXEL_SIZE, 0, &v) != FcResultMatch &&
+			    FcPatternGet(pattern, FC_SIZE, 0, &v) != FcResultMatch)
+				FcPatternAddDouble(pattern, FC_PIXEL_SIZE, win.ch);
+			if (styles[s].weight >= 0) {
+				FcPatternDel(pattern, FC_WEIGHT);
+				FcPatternAddInteger(pattern, FC_WEIGHT, styles[s].weight);
+			}
+			if (styles[s].slant >= 0) {
+				FcPatternDel(pattern, FC_SLANT);
+				FcPatternAddInteger(pattern, FC_SLANT, styles[s].slant);
+			}
+			if (FcPatternGet(pattern, FC_MINSPACE, 0, &v) != FcResultMatch)
+				FcPatternAddBool(pattern, FC_MINSPACE, 1);
+			FcConfigSubstitute(NULL, pattern, FcMatchPattern);
+			XftDefaultSubstitute(xw.dpy, xw.scr, pattern);
+			match = FcFontMatch(NULL, pattern, &result);
+			FcPatternDestroy(pattern);
+			if (!match || !(f = xftopenfit(match, win.ch)))
+				continue;
+
+			if (frclen >= frccap) {
+				frccap += 16;
+				frc = xrealloc(frc, frccap * sizeof(Fontcache));
+			}
+			frc[frclen].font = f;
+			frc[frclen].flags = styles[s].flags;
+			frc[frclen].unicodep = 0;
+			frclen++;
+		}
+	}
+}
+
 void
-xloadfonts(const char *fontstr, double fontsize)
+xloadfonts(const char *fontres)
 {
 	FcPattern *pattern;
-	double fontval;
+	char **list;
+	int n, i;
 
-	if (fontstr[0] == '-')
-		pattern = XftXlfdParse(fontstr, False, False);
-	else
-		pattern = FcNameParse((const FcChar8 *)fontstr);
+	if ((n = parsefontlist(fontres, &list)) == 0)
+		die("can't open font %s\n", fontres);
 
-	if (!pattern)
-		die("can't open font %s\n", fontstr);
+	if (!(pattern = fontpattern(list[0])))
+		die("can't open font %s\n", list[0]);
 
-	if (fontsize > 1) {
-		FcPatternDel(pattern, FC_PIXEL_SIZE);
-		FcPatternDel(pattern, FC_SIZE);
-		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, (double)fontsize);
-		usedfontsize = fontsize;
-	} else {
-		if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &fontval) ==
-				FcResultMatch) {
-			usedfontsize = fontval;
-		} else if (FcPatternGetDouble(pattern, FC_SIZE, 0, &fontval) ==
-				FcResultMatch) {
-			usedfontsize = -1;
-		} else {
-			/*
-			 * Default font size is 12, if none given. This is to
-			 * have a known usedfontsize value.
-			 */
-			FcPatternAddDouble(pattern, FC_PIXEL_SIZE, 12);
-			usedfontsize = 12;
-		}
-		defaultfontsize = usedfontsize;
-	}
+	if (FcPatternGet(pattern, FC_PIXEL_SIZE, 0, &(FcValue){0}) != FcResultMatch &&
+	    FcPatternGet(pattern, FC_SIZE, 0, &(FcValue){0}) != FcResultMatch)
+		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, 12);
 
 	if (xloadfont(&dc.font, pattern))
-		die("can't open font %s\n", fontstr);
+		die("can't open font %s\n", list[0]);
 
-	if (usedfontsize < 0) {
-		FcPatternGetDouble(dc.font.match->pattern,
-		                   FC_PIXEL_SIZE, 0, &fontval);
-		usedfontsize = fontval;
-		if (fontsize == 0)
-			defaultfontsize = fontval;
-	}
-
-	/* Setting character width and height. */
-	win.cw = ceilf(dc.font.width * cwscale);
-	win.ch = ceilf(dc.font.height * chscale);
+	/* Setting character width and height (letterSpace, lineSpace). */
+	win.cw = MAX(dc.font.width + letterspace, 1);
+	win.ch = dc.font.height + linespace;
 
 	FcPatternDel(pattern, FC_SLANT);
 	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ITALIC);
 	if (xloadfont(&dc.ifont, pattern))
-		die("can't open font %s\n", fontstr);
+		die("can't open font %s\n", list[0]);
 
 	FcPatternDel(pattern, FC_WEIGHT);
 	FcPatternAddInteger(pattern, FC_WEIGHT, FC_WEIGHT_BOLD);
 	if (xloadfont(&dc.ibfont, pattern))
-		die("can't open font %s\n", fontstr);
+		die("can't open font %s\n", list[0]);
 
 	FcPatternDel(pattern, FC_SLANT);
 	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ROMAN);
 	if (xloadfont(&dc.bfont, pattern))
-		die("can't open font %s\n", fontstr);
+		die("can't open font %s\n", list[0]);
 
 	FcPatternDestroy(pattern);
+
+	xloadsparefonts(list + 1, n - 1);
+
+	for (i = 0; i < n; i++)
+		free(list[i]);
+	free(list);
 }
 
 void
@@ -1070,6 +1580,95 @@ xunloadfonts(void)
 	xunloadfont(&dc.bfont);
 	xunloadfont(&dc.ifont);
 	xunloadfont(&dc.ibfont);
+}
+
+/* OSC 710 / resize-font: set a new font, keeping the rows and columns */
+static void
+setfontres(const char *res)
+{
+	int x, y, x1, y1, dx, dy, oldw = win.w, oldh = win.h;
+	uint bw, d, w1, h1;
+	Window r, child;
+
+	if (res != fontres) {
+		free(fontres);
+		fontres = xstrdup(res);
+	}
+	xunloadfonts();
+	xloadfonts(fontres);
+
+	win.w = 2 * borderpx + tiscols() * win.cw;
+	win.h = 2 * borderpx + tisrows() * win.ch;
+	xhints();
+
+	/* SMART_RESIZE: keep the window edge that is nearer the screen edge */
+	XTranslateCoordinates(xw.dpy, xw.win, DefaultRootWindow(xw.dpy),
+	                      0, 0, &x, &y, &child);
+	XGetGeometry(xw.dpy, xw.win, &r, &x1, &y1, &w1, &h1, &bw, &d);
+	x1 = (DisplayWidth(xw.dpy, xw.scr) - oldw) / 2;
+	y1 = (DisplayHeight(xw.dpy, xw.scr) - oldh) / 2;
+	dx = oldw - win.w;
+	dy = oldh - win.h;
+	if (x < x1)
+		dx = 0;
+	else if (x == x1)
+		dx /= 2;
+	if (y < y1)
+		dy = 0;
+	else if (y == y1)
+		dy /= 2;
+	XMoveResizeWindow(xw.dpy, xw.win, x + dx, y + dy, win.w, win.h);
+
+	cresize(win.w, win.h);
+	redraw();
+}
+
+/* the resize-font extension */
+static char *
+fontchangesize(const char *res, int delta)
+{
+	char *out = xmalloc(strlen(res) + 64), *o = out;
+	const char *p = res;
+	long v;
+	char *end;
+
+	/* s/(?<=size=)(\d+)/$1+$delta/ge */
+	while (*p) {
+		if (p - res >= 5 && !strncmp(p - 5, "size=", 5) &&
+		    isdigit((uchar)*p) && (o - out) < strlen(res) + 48) {
+			v = strtol(p, &end, 10);
+			o += sprintf(o, "%ld", MAX(v + delta, 1));
+			p = end;
+			continue;
+		}
+		*o++ = *p++;
+	}
+	*o = '\0';
+	return out;
+}
+
+void
+resizefont(const char *arg)
+{
+	static const char *names[] = {
+		"font:", "boldFont:", "italicFont:", "boldItalicFont:",
+	};
+	const char *values[4] = { fontres, "", "", "" };
+	struct timespec now;
+	char *s;
+
+	if (!strcmp(arg, "bigger") || !strcmp(arg, "smaller")) {
+		s = fontchangesize(fontres, !strcmp(arg, "bigger") ?
+		                   fontstep : -fontstep);
+		setfontres(s);
+		free(s);
+	} else if (!strcmp(arg, "reset")) {
+		setfontres(fontresdefault);
+	} else if (!strcmp(arg, "show")) {
+		fontoverlay(names, values, LEN(names));
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		fontovtimer = tsadd(now, 1000);
+	}
 }
 
 int
@@ -1134,21 +1733,39 @@ xinit(int cols, int rows)
 	Window parent, root;
 	pid_t thispid = getpid();
 	XColor xmousefg, xmousebg;
+	XVisualInfo vis;
 
-	if (!(xw.dpy = XOpenDisplay(NULL)))
-		die("can't open display\n");
 	xw.scr = XDefaultScreen(xw.dpy);
-	xw.vis = XDefaultVisual(xw.dpy, xw.scr);
+	root = XRootWindow(xw.dpy, xw.scr);
+	if (!(opt_embed && (parent = strtol(opt_embed, NULL, 0))))
+		parent = root;
+
+	/* URxvt.depth: 32 gives a visual with an alpha channel */
+	if (depth > 0 && XMatchVisualInfo(xw.dpy, xw.scr, depth, TrueColor, &vis)) {
+		xw.vis = vis.visual;
+		xw.depth = vis.depth;
+	} else {
+		xw.vis = XDefaultVisual(xw.dpy, xw.scr);
+		xw.depth = XDefaultDepth(xw.dpy, xw.scr);
+	}
+	getourmods();
+	matchermask = ShiftMask | ControlMask | xw.metamask | xw.level3mask;
+	if (matcherstate & MATCHERMETA)
+		matcherstate = (matcherstate & ~MATCHERMETA) | xw.metamask;
 
 	/* font */
 	if (!FcInit())
 		die("could not init fontconfig.\n");
 
-	usedfont = (opt_font == NULL)? font : opt_font;
-	xloadfonts(usedfont, 0);
+	fontres = xstrdup(opt_font ? opt_font : font);
+	fontresdefault = xstrdup(fontres);
+	xloadfonts(fontres);
 
 	/* colors */
-	xw.cmap = XDefaultColormap(xw.dpy, xw.scr);
+	if (xw.vis == XDefaultVisual(xw.dpy, xw.scr))
+		xw.cmap = XDefaultColormap(xw.dpy, xw.scr);
+	else
+		xw.cmap = XCreateColormap(xw.dpy, root, xw.vis, AllocNone);
 	xloadcols();
 
 	/* adjust fixed window geometry */
@@ -1168,11 +1785,8 @@ xinit(int cols, int rows)
 		| ButtonMotionMask | ButtonPressMask | ButtonReleaseMask;
 	xw.attrs.colormap = xw.cmap;
 
-	root = XRootWindow(xw.dpy, xw.scr);
-	if (!(opt_embed && (parent = strtol(opt_embed, NULL, 0))))
-		parent = root;
 	xw.win = XCreateWindow(xw.dpy, root, xw.l, xw.t,
-			win.w, win.h, 0, XDefaultDepth(xw.dpy, xw.scr), InputOutput,
+			win.w, win.h, 0, xw.depth, InputOutput,
 			xw.vis, CWBackPixel | CWBorderPixel | CWBitGravity
 			| CWEventMask | CWColormap, &xw.attrs);
 	if (parent != root)
@@ -1182,13 +1796,14 @@ xinit(int cols, int rows)
 	gcvalues.graphics_exposures = False;
 	dc.gc = XCreateGC(xw.dpy, xw.win, GCGraphicsExposures,
 			&gcvalues);
-	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h,
-			DefaultDepth(xw.dpy, xw.scr));
+	fcntl(XConnectionNumber(xw.dpy), F_SETFD, FD_CLOEXEC);
+	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
 	XSetForeground(xw.dpy, dc.gc, dc.col[defaultbg].pixel);
 	XFillRectangle(xw.dpy, xw.buf, dc.gc, 0, 0, win.w, win.h);
 
 	/* font spec buffer */
 	xw.specbuf = xmalloc(cols * sizeof(GlyphFontSpec));
+	cellkind = xmalloc(cols + 2);
 
 	/* Xft rendering context */
 	xw.draw = XftDrawCreate(xw.dpy, xw.buf, xw.vis, xw.cmap);
@@ -1245,7 +1860,7 @@ xinit(int cols, int rows)
 int
 xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x, int y)
 {
-	float winx = borderpx + x * win.cw, winy = borderpx + y * win.ch, xp, yp;
+	float winx = borderpx + x * win.cw, winy = borderpx + y * win.ch, xp;
 	ushort mode, prevmode = USHRT_MAX;
 	Font *font = &dc.font;
 	int frcflags = FRC_NORMAL;
@@ -1258,14 +1873,15 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	FcCharSet *fccharset;
 	int i, f, numspecs = 0;
 
-	for (i = 0, xp = winx, yp = winy + font->ascent; i < len; ++i) {
+	for (i = 0, xp = winx; i < len; ++i) {
 		/* Fetch rune and mode for current glyph. */
 		rune = glyphs[i].u;
 		mode = glyphs[i].mode;
 
 		/* Skip dummy wide-character spacing. */
-		if (mode == ATTR_WDUMMY)
+		if (mode & ATTR_WDUMMY)
 			continue;
+		mode &= ~(ATTR_SET|ATTR_TABPAD|ATTR_WRAP);
 
 		/* Determine font for glyph if different from previous glyph. */
 		if (prevmode != mode) {
@@ -1283,7 +1899,27 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 				font = &dc.bfont;
 				frcflags = FRC_BOLD;
 			}
-			yp = winy + font->ascent;
+		}
+
+		/*
+		 * urxvt's built-in font comes first: control characters and
+		 * the box drawing range are drawn by us, spaces not at all.
+		 */
+		cellkind[i] = CELL_FONT;
+		if (rune == ' ' || rune == '\t' || rune == 0) {
+			cellkind[i] = CELL_SPACE;
+			xp += runewidth;
+			continue;
+		}
+		if (rune <= 0x1f || BETWEEN(rune, 0x80, 0x9f)) {
+			cellkind[i] = CELL_RECT;
+			xp += runewidth;
+			continue;
+		}
+		if (BETWEEN(rune, 0x2500, 0x259f)) {
+			cellkind[i] = CELL_LINEDRAW;
+			xp += runewidth;
+			continue;
 		}
 
 		/* Lookup character index with default font. */
@@ -1291,8 +1927,9 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 		if (glyphidx) {
 			specs[numspecs].font = font->match;
 			specs[numspecs].glyph = glyphidx;
-			specs[numspecs].x = (short)xp;
-			specs[numspecs].y = (short)yp;
+			specs[numspecs].x = (short)(xp + glyphoffset(font->match,
+			                    glyphidx, runewidth));
+			specs[numspecs].y = (short)(winy + font->match->ascent);
 			xp += runewidth;
 			numspecs++;
 			continue;
@@ -1346,8 +1983,7 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 				frc = xrealloc(frc, frccap * sizeof(Fontcache));
 			}
 
-			frc[frclen].font = XftFontOpenPattern(xw.dpy,
-					fontpattern);
+			frc[frclen].font = xftopenfit(fontpattern, win.ch);
 			if (!frc[frclen].font)
 				die("XftFontOpenPattern failed seeking fallback font: %s\n",
 					strerror(errno));
@@ -1363,10 +1999,18 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 			FcCharSetDestroy(fccharset);
 		}
 
+		if (!glyphidx) {
+			/* no font has it: urxvt draws a rectangle */
+			cellkind[i] = CELL_RECT;
+			xp += runewidth;
+			continue;
+		}
+
 		specs[numspecs].font = frc[f].font;
 		specs[numspecs].glyph = glyphidx;
-		specs[numspecs].x = (short)xp;
-		specs[numspecs].y = (short)yp;
+		specs[numspecs].x = (short)(xp + glyphoffset(frc[f].font, glyphidx,
+		                    runewidth));
+		specs[numspecs].y = (short)(winy + frc[f].font->ascent);
 		xp += runewidth;
 		numspecs++;
 	}
@@ -1374,10 +2018,110 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 	return numspecs;
 }
 
-void
-xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, int y)
+/* "the xft font cell might differ from the terminal font cell" */
+static int
+glyphoffset(XftFont *f, FT_UInt glyph, float cwidth)
 {
-	int charlen = len * ((base.mode & ATTR_WIDE) ? 2 : 1);
+	XGlyphInfo g;
+
+	XftGlyphExtents(xw.dpy, f, &glyph, 1, &g);
+	return g.xOff ? ((int)cwidth - g.xOff) >> 1 : 0;
+}
+
+/* rxvt_font_default::draw: box drawing and unknown characters */
+static void
+xdrawbuiltin(const Glyph *glyphs, int len, int x, int y, Color *fg)
+{
+#include "linedraw.h"
+	int i, W, H, xs, ys, op, a, b, x1, y1, x2, y2, k;
+	int x_[16], y_[16];
+	uint32_t *ca, *cb, command;
+	ulong pixel = fg->pixel;
+	XGCValues gcv;
+	Pixmap stip;
+	static char bm[] = { 0,0 , 3,1 , 1,2 , 1,0 };
+
+	if (xw.depth == 32)
+		pixel |= 0xff000000UL;
+	XSetForeground(xw.dpy, dc.gc, pixel);
+
+	for (i = 0; i < len; i++) {
+		if (glyphs[i].mode & ATTR_WDUMMY)
+			continue;
+		W = win.cw * ((glyphs[i].mode & ATTR_WIDE) ? 2 : 1);
+		H = win.ch;
+		xs = borderpx + (x + i) * win.cw;
+		ys = borderpx + y * win.ch;
+
+		if (cellkind[i] == CELL_RECT) {
+			XDrawRectangle(xw.dpy, xw.buf, dc.gc, xs + 2, ys + 2,
+			               W - 4, H - 4);
+			continue;
+		}
+		if (cellkind[i] != CELL_LINEDRAW)
+			continue;
+
+		ca = linedraw_command + (linedraw_offs[glyphs[i].u - 0x2500] >> 4);
+		cb = ca + (linedraw_offs[glyphs[i].u - 0x2500] & 15);
+
+		for (k = 0; k <= 8; k++) {
+			x_[k] = xs + ((W-1) * k + (k*7/8)) / 8;
+			y_[k] = ys + ((H-1) * k + (k*7/8)) / 8;
+		}
+		x_[10] = xs + (W - 1) / 2; x_[9] = x_[10] - 1; x_[11] = x_[10] + 1;
+		y_[10] = ys + (H - 1) / 2; y_[9] = y_[10] - 1; y_[11] = y_[10] + 1;
+
+		gcv.cap_style = CapButt;
+		gcv.line_width = 0;
+		XChangeGC(xw.dpy, dc.gc, GCLineWidth | GCCapStyle, &gcv);
+
+		while (ca < cb) {
+			command = *ca++;
+			op = (command >> 24) & 255;
+			a  = (command >> 20) & 15;
+			b  = (command >> 16) & 15;
+			x1 = x_[(command >> 12) & 15];
+			y1 = y_[(command >>  8) & 15];
+			x2 = x_[(command >>  4) & 15];
+			y2 = y_[(command >>  0) & 15];
+
+			switch (op) {
+			case 0: /* line */
+				XDrawLine(xw.dpy, xw.buf, dc.gc, x1, y1, x2, y2);
+				break;
+			case 1: /* rectangle, possibly stippled */
+				if (a) {
+					stip = XCreateBitmapFromData(xw.dpy, xw.buf,
+					                             bm + a * 2, 2, 2);
+					gcv.fill_style = FillStippled;
+					gcv.stipple = stip;
+					gcv.ts_x_origin = xs;
+					gcv.ts_y_origin = ys;
+					XChangeGC(xw.dpy, dc.gc, GCFillStyle | GCStipple |
+					          GCTileStipXOrigin | GCTileStipYOrigin, &gcv);
+				}
+				XFillRectangle(xw.dpy, xw.buf, dc.gc, x1, y1,
+				               x2 - x1 + 1, y2 - y1 + 1);
+				if (a) {
+					XFreePixmap(xw.dpy, stip);
+					gcv.fill_style = FillSolid;
+					XChangeGC(xw.dpy, dc.gc, GCFillStyle, &gcv);
+				}
+				break;
+			case 2: /* arc */
+				XDrawArc(xw.dpy, xw.buf, dc.gc, x1 - W/2, y1 - H/2,
+				         W-1, H-1, (a - 1) * 90*64, (b - 1) * 90*64);
+				break;
+			}
+		}
+	}
+}
+
+void
+xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, int y,
+                    const Glyph *cells, int ncells)
+{
+	int charlen = ncells;
 	int winx = borderpx + x * win.cw, winy = borderpx + y * win.ch,
 	    width = charlen * win.cw;
 	Color *fg, *bg, *temp, revfg, revbg, truefg, truebg;
@@ -1493,15 +2237,18 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 
 	/* Render the glyphs. */
 	XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
+	XSetClipRectangles(xw.dpy, dc.gc, winx, winy, &r, 1, Unsorted);
+	xdrawbuiltin(cells, ncells, x, y, fg);
+	XSetClipMask(xw.dpy, dc.gc, None);
 
 	/* Render underline and strikethrough. */
 	if (base.mode & ATTR_UNDERLINE) {
-		XftDrawRect(xw.draw, fg, winx, winy + dc.font.ascent * chscale + 1,
+		XftDrawRect(xw.draw, fg, winx, winy + dc.font.ascent + 1,
 				width, 1);
 	}
 
 	if (base.mode & ATTR_STRUCK) {
-		XftDrawRect(xw.draw, fg, winx, winy + 2 * dc.font.ascent * chscale / 3,
+		XftDrawRect(xw.draw, fg, winx, winy + 2 * dc.font.ascent / 3,
 				width, 1);
 	}
 
@@ -1516,47 +2263,36 @@ xdrawglyph(Glyph g, int x, int y)
 	XftGlyphFontSpec spec;
 
 	numspecs = xmakeglyphfontspecs(&spec, &g, 1, x, y);
-	xdrawglyphfontspecs(&spec, g, numspecs, x, y);
+	xdrawglyphfontspecs(&spec, g, numspecs, x, y, &g,
+	                    (g.mode & ATTR_WIDE) ? 2 : 1);
+}
+
+static int cursorcells; /* cells covered by the cursor (tabs) */
+
+void
+xsetcursorcells(int n)
+{
+	cursorcells = n;
 }
 
 void
 xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 {
 	Color drawcol;
+	int width;
+	XRectangle r;
 
 	/* remove the old cursor */
-	if (selected(ox, oy))
-		og.mode ^= ATTR_REVERSE;
 	xdrawglyph(og, ox, oy);
 
 	if (IS_SET(MODE_HIDE))
 		return;
 
-	/*
-	 * Select the right color for the right mode.
-	 */
-	g.mode &= ATTR_BOLD|ATTR_ITALIC|ATTR_UNDERLINE|ATTR_STRUCK|ATTR_WIDE;
-
-	if (IS_SET(MODE_REVERSE)) {
-		g.mode |= ATTR_REVERSE;
-		g.bg = defaultfg;
-		if (selected(cx, cy)) {
-			drawcol = dc.col[defaultcs];
-			g.fg = defaultrcs;
-		} else {
-			drawcol = dc.col[defaultrcs];
-			g.fg = defaultcs;
-		}
-	} else {
-		if (selected(cx, cy)) {
-			g.fg = defaultfg;
-			g.bg = defaultrcs;
-		} else {
-			g.fg = defaultbg;
-			g.bg = defaultcs;
-		}
-		drawcol = dc.col[g.bg];
-	}
+	/* ccol1: cursorColor, ccol2: cursorColor2 (default: background) */
+	drawcol = dc.col[defaultcs];
+	width = win.cw * (cursorcells ? cursorcells :
+	                  (g.mode & ATTR_WIDE) ? 2 : 1);
+	g.mode &= ~(ATTR_SET|ATTR_TABPAD|ATTR_WRAP);
 
 	/* draw the new one */
 	if (IS_SET(MODE_FOCUSED)) {
@@ -1567,6 +2303,20 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 		case 0: /* Blinking Block */
 		case 1: /* Blinking Block (Default) */
 		case 2: /* Steady Block */
+			/* rend ^= RS_RVid; fg = ccol1; bg = ccol2 */
+			g.mode ^= ATTR_REVERSE;
+			g.mode &= ~(ATTR_BLINK|ATTR_INVISIBLE);
+			g.fg = defaultcs;
+			g.bg = cursorcolor2;
+			if (cursorcells > 1) {
+				/* a tab: one "character" spanning the cells */
+				r = (XRectangle){ 0, 0, width, win.ch };
+				XftDrawRect(xw.draw, &dc.col[(g.mode & ATTR_REVERSE) ?
+				            g.fg : g.bg], borderpx + cx * win.cw,
+				            borderpx + cy * win.ch, width, win.ch);
+				(void)r;
+				break;
+			}
 			xdrawglyph(g, cx, cy);
 			break;
 		case 3: /* Blinking Underline */
@@ -1586,22 +2336,23 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 			break;
 		}
 	} else {
+		/* XDrawRectangle (x, y, w - 1, h - 1) */
 		XftDrawRect(xw.draw, &drawcol,
 				borderpx + cx * win.cw,
 				borderpx + cy * win.ch,
-				win.cw - 1, 1);
+				width, 1);
 		XftDrawRect(xw.draw, &drawcol,
 				borderpx + cx * win.cw,
 				borderpx + cy * win.ch,
-				1, win.ch - 1);
+				1, win.ch);
 		XftDrawRect(xw.draw, &drawcol,
-				borderpx + (cx + 1) * win.cw - 1,
+				borderpx + cx * win.cw + width - 1,
 				borderpx + cy * win.ch,
-				1, win.ch - 1);
+				1, win.ch);
 		XftDrawRect(xw.draw, &drawcol,
 				borderpx + cx * win.cw,
 				borderpx + (cy + 1) * win.ch - 1,
-				win.cw, 1);
+				width, 1);
 	}
 }
 
@@ -1657,32 +2408,30 @@ xstartdraw(void)
 void
 xdrawline(Line line, int x1, int y1, int x2)
 {
-	int i, x, ox, numspecs;
+	int x, ox, numspecs;
 	Glyph base, new;
 	XftGlyphFontSpec *specs = xw.specbuf;
 
-	numspecs = xmakeglyphfontspecs(specs, &line[x1], x2 - x1, x1, y1);
-	i = ox = 0;
-	for (x = x1; x < x2 && i < numspecs; x++) {
-		new = line[x];
-		if (new.mode == ATTR_WDUMMY)
-			continue;
-		if (selected(x, y1))
-			new.mode ^= ATTR_REVERSE;
-		if (i > 0 && ATTRCMP(base, new)) {
-			xdrawglyphfontspecs(specs, base, i, ox, y1);
-			specs += i;
-			numspecs -= i;
-			i = 0;
+	for (x = x1; x < x2; x = ox) {
+		/* a run of cells with the same attributes */
+		base = line[x];
+		base.mode &= ~(ATTR_SET|ATTR_TABPAD|ATTR_WRAP);
+		for (ox = x + 1; ox < x2; ox++) {
+			new = line[ox];
+			if (new.mode & ATTR_WDUMMY)
+				continue;
+			new.mode &= ~(ATTR_SET|ATTR_TABPAD|ATTR_WRAP);
+			if (ATTRCMP(base, new))
+				break;
 		}
-		if (i == 0) {
-			ox = x;
-			base = new;
+		if (base.mode & ATTR_WDUMMY) {
+			/* orphaned padding of a wide character */
+			base.mode &= ~ATTR_WDUMMY;
+			base.u = ' ';
 		}
-		i++;
+		numspecs = xmakeglyphfontspecs(specs, &line[x], ox - x, x, y1);
+		xdrawglyphfontspecs(specs, base, numspecs, x, y1, &line[x], ox - x);
 	}
-	if (i > 0)
-		xdrawglyphfontspecs(specs, base, i, ox, y1);
 }
 
 void
@@ -1768,10 +2517,17 @@ xseturgency(int add)
 void
 xbell(void)
 {
-	if (!(IS_SET(MODE_FOCUSED)))
+	/* rxvt_term::scr_bell */
+	if (urgentonbell && !IS_SET(MODE_FOCUSED))
 		xseturgency(1);
-	if (bellvolume)
-		XkbBell(xw.dpy, xw.win, bellvolume, (Atom)NULL);
+	if (visualbell) {
+		xsetmode(!IS_SET(MODE_REVERSE), MODE_REVERSE);
+		XFlush(xw.dpy);
+		nanosleep(&(struct timespec){ 0, 20000000 }, NULL);
+		xsetmode(!IS_SET(MODE_REVERSE), MODE_REVERSE);
+	} else {
+		XBell(xw.dpy, bellvolume);
+	}
 }
 
 void
@@ -1802,6 +2558,235 @@ int
 match(uint mask, uint state)
 {
 	return mask == XK_ANY_MOD || mask == (state & ~ignoremod);
+}
+
+/* ------------------------------------------------------------------ */
+/* urxvt keysym resources (URxvt.keysym.*)                              */
+/* ------------------------------------------------------------------ */
+
+#define UK_META      0x0100
+#define UK_NUMLOCK   0x0200
+#define UK_APPKEYPAD 0x0400
+#define UK_LEVEL3    0x0800
+#define UK_XMODS     (ShiftMask|LockMask|ControlMask|Mod1Mask|Mod2Mask \
+                      |Mod3Mask|Mod4Mask|Mod5Mask)
+
+typedef struct {
+	KeySym sym;
+	uint state;
+	char *action;
+} UKey;
+
+static UKey *ukeys;
+static int nukeys;
+
+static int
+popcount(uint x)
+{
+	int n = 0;
+
+	for (; x; x &= x - 1)
+		n++;
+	return n;
+}
+
+/* rxvt_term::parse_keysym */
+static long
+ukparse(const char *str, uint *state)
+{
+	static const struct { const char *name; uint value; } voc[] = {
+		{ "ISOLevel3", UK_LEVEL3 }, { "AppKeypad", UK_APPKEYPAD },
+		{ "Control", ControlMask }, { "NumLock", UK_NUMLOCK },
+		{ "Shift", ShiftMask }, { "Meta", UK_META }, { "Lock", LockMask },
+		{ "Mod1", Mod1Mask }, { "Mod2", Mod2Mask }, { "Mod3", Mod3Mask },
+		{ "Mod4", Mod4Mask }, { "Mod5", Mod5Mask },
+		{ "I", UK_LEVEL3 }, { "K", UK_APPKEYPAD }, { "C", ControlMask },
+		{ "N", UK_NUMLOCK }, { "S", ShiftMask }, { "M", UK_META },
+		{ "A", UK_META }, { "L", LockMask }, { "1", Mod1Mask },
+		{ "2", Mod2Mask }, { "3", Mod3Mask }, { "4", Mod4Mask },
+		{ "5", Mod5Mask },
+	};
+	const char *key = strrchr(str, '-');
+	char *end;
+	KeySym sym;
+	int i;
+
+	*state = 0;
+	key = key ? key + 1 : str;
+	if (*key == '\0')
+		return -1;
+
+	while (str < key) {
+		for (i = 0; i < LEN(voc); i++) {
+			if (!strncmp(str, voc[i].name, strlen(voc[i].name))) {
+				*state |= voc[i].value;
+				str += strlen(voc[i].name);
+				break;
+			}
+		}
+		if (i >= LEN(voc))
+			return -1;
+		if (*str == '-')
+			++str;
+	}
+
+	if ((sym = XStringToKeysym(str)) == NoSymbol) {
+		sym = strtol(str, &end, 16);
+		if (*end)
+			return -1;
+	}
+	return sym;
+}
+
+static UKey *
+ukfind(KeySym sym, uint state)
+{
+	int i;
+
+	for (i = 0; i < nukeys; i++) {
+		if (ukeys[i].sym == sym && ukeys[i].state == state)
+			return &ukeys[i];
+	}
+	return NULL;
+}
+
+/* rxvt_term::bind_action */
+static int
+ukbind(const char *spec, const char *action)
+{
+	long sym;
+	uint state;
+	UKey *k;
+
+	if (!*action || (sym = ukparse(spec, &state)) == -1)
+		return -1;
+	if (!(k = ukfind(sym, state))) {
+		ukeys = xrealloc(ukeys, ++nukeys * sizeof(UKey));
+		k = &ukeys[nukeys - 1];
+		k->sym = sym;
+		k->state = state;
+	} else {
+		free(k->action);
+	}
+	k->action = xstrdup(action);
+	return 1;
+}
+
+static int
+ukbound(const char *spec)
+{
+	long sym;
+	uint state;
+
+	return (sym = ukparse(spec, &state)) != -1 && ukfind(sym, state);
+}
+
+static void
+selrot13(void)
+{
+	char *p;
+
+	if (!xsel.primary)
+		return;
+	for (p = xsel.primary; *p; p++) {
+		if (BETWEEN(*p, 'a', 'z'))
+			*p = 'a' + (*p - 'a' + 13) % 26;
+		else if (BETWEEN(*p, 'A', 'Z'))
+			*p = 'A' + (*p - 'A' + 13) % 26;
+	}
+}
+
+/* HOOK_ACTION / HOOK_USER_COMMAND */
+static void
+ukaction(const char *ext, const char *arg)
+{
+	Arg a = {0};
+
+	if (!strcmp(ext, "keyboard-select") && extenabled(EXT_KBDSELECT)) {
+		if (!strcmp(arg, "activate") || !strcmp(arg, "search")) {
+			a.i = !strcmp(arg, "search");
+			kbdselect(&a);
+		}
+	} else if (!strcmp(ext, "searchable-scrollback") &&
+	           extenabled(EXT_SEARCHABLE)) {
+		if (!strcmp(arg, "start"))
+			searchstart(&a);
+	} else if (!strcmp(ext, "resize-font") && extenabled(EXT_RESIZEFONT)) {
+		resizefont(arg);
+	} else if (!strcmp(ext, "selection") && extenabled(EXT_SELECTION)) {
+		if (!strcmp(arg, "rot13"))
+			selrot13();
+	} else if (!strcmp(ext, "matcher") && extenabled(EXT_MATCHER)) {
+		matcheraction(arg);
+	}
+}
+
+/* keyboard_manager::dispatch, returns 1 if the key was handled */
+static int
+ukdispatch(KeySym sym, uint xstate, const char *kbuf, int len)
+{
+	uint state = xstate & UK_XMODS;
+	UKey *k, *best = NULL;
+	char *colon, ext[64];
+	int i;
+
+	if (state & xw.metamask)
+		state |= UK_META;
+	if (state & xw.numlockmask)
+		state |= UK_NUMLOCK;
+	if (state & xw.level3mask)
+		state |= UK_LEVEL3;
+	if (!!IS_SET(MODE_APPKEYPAD) != !!(state & ShiftMask))
+		state |= UK_APPKEYPAD;
+
+	/* match only the specified bits, the more bits, the higher priority */
+	for (i = 0; i < nukeys; i++) {
+		k = &ukeys[i];
+		if (k->sym != sym || (k->state & state) != k->state)
+			continue;
+		if (!best || popcount(k->state) > popcount(best->state))
+			best = k;
+	}
+	if (!best)
+		return 0;
+
+	if (!strncmp(best->action, "builtin-string:", 15)) {
+		ttywriteuser(kbuf, len);
+		return 1;
+	}
+	if (!strncmp(best->action, "builtin:", 8))
+		return 0;
+
+	if ((colon = strchr(best->action, ':'))) {
+		if (!strncmp(best->action, "command:", 8)) {
+			twriteinput(colon + 1, strlen(colon + 1));
+		} else if (!strncmp(best->action, "string:", 7)) {
+			ttywriteuser(colon + 1, strlen(colon + 1));
+		} else if (!strncmp(best->action, "perl:", 5)) {
+			/* user command "ext:arg" */
+			snprintf(ext, sizeof(ext), "%s", colon + 1);
+			if ((colon = strchr(ext, ':'))) {
+				*colon = '\0';
+				ukaction(ext, strchr(best->action + 5, ':') + 1);
+			}
+		} else {
+			snprintf(ext, sizeof(ext), "%.*s",
+			         (int)(colon - best->action), best->action);
+			ukaction(ext, colon + 1);
+		}
+	} else {
+		ttywriteuser(best->action, strlen(best->action));
+	}
+	return 1;
+}
+
+/* tt_write_user_input */
+void
+ttywriteuser(const char *s, size_t n)
+{
+	if (scrollttykeypress)
+		kscrollto(0);
+	ttywrite(s, n, 1);
 }
 
 char*
@@ -1846,14 +2831,17 @@ kpress(XEvent *ev)
 {
 	XKeyEvent *e = &ev->xkey;
 	KeySym ksym = NoSymbol;
-	char buf[64], *customkey;
-	int len;
+	char buf[KBUFSZ], *customkey;
+	int len, shft, ctrl, meta, lnsppg;
 	Rune c;
 	Status status;
-	Shortcut *bp;
 
 	if (IS_SET(MODE_KBDLOCK))
 		return;
+
+	shft = e->state & ShiftMask;
+	ctrl = e->state & ControlMask;
+	meta = e->state & xw.metamask;
 
 	if (xw.ime.xic) {
 		len = XmbLookupString(xw.ime.xic, e, buf, sizeof buf, &ksym, &status);
@@ -1862,24 +2850,14 @@ kpress(XEvent *ev)
 	} else {
 		len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
 	}
-	/* 1. shortcuts */
-	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
-		if (ksym == bp->keysym && match(bp->mod, e->state)) {
-			bp->func(&(bp->arg));
-			return;
-		}
-	}
+	if (len < 0)
+		len = 0;
 
-	/* 2. custom keys from config.h */
+	/* the string the key produces: st's key table, else the text */
 	if ((customkey = kmap(ksym, e->state))) {
-		ttywrite(customkey, strlen(customkey), 1);
-		return;
-	}
-
-	/* 3. composed string from input method */
-	if (len == 0)
-		return;
-	if (len == 1 && e->state & Mod1Mask) {
+		len = MIN(strlen(customkey), sizeof(buf) - 1);
+		memcpy(buf, customkey, len);
+	} else if (len == 1 && e->state & Mod1Mask) {
 		if (IS_SET(MODE_8BIT)) {
 			if (*buf < 0177) {
 				c = *buf | 0x80;
@@ -1891,7 +2869,51 @@ kpress(XEvent *ev)
 			len = 2;
 		}
 	}
-	ttywrite(buf, len, 1);
+
+	/* the key_press hooks of the extensions (keyboard-select etc.) */
+	if (extkeypress(ksym, e->state, buf, len))
+		return;
+
+	if (ksym != NoSymbol) {
+		/* keysym bindings (extension actions) */
+		if (ukdispatch(ksym, e->state, buf, len))
+			return;
+
+		/* urxvt: Shift-Prior/Next scroll back */
+		if (savelines && shft && !ctrl && !meta) {
+			lnsppg = MAX(tisrows() - 1, 1);
+			if (ksym == XK_Prior) {
+				kscroll(lnsppg);
+				return;
+			} else if (ksym == XK_Next) {
+				kscroll(-lnsppg);
+				return;
+			}
+		}
+
+		/* urxvt: Shift-Insert pastes the PRIMARY selection */
+		if (shft && !ctrl && !meta && ksym == XK_Insert) {
+			selpaste(NULL);
+			return;
+		}
+
+		/* urxvt: Ctrl-Meta-c/v copy/paste the CLIPBOARD */
+		if (ctrl && meta && (ksym == XK_c || ksym == XK_v)) {
+			if (ksym == XK_v)
+				clippaste(NULL);
+			else
+				clipcopy(NULL);
+			return;
+		}
+
+		/* st's own shortcuts (config.h) */
+		if (shortcut(ksym, e->state))
+			return;
+	}
+
+	if (len <= 0)
+		return;
+	ttywriteuser(buf, len);
 }
 
 void
@@ -1931,7 +2953,7 @@ run(void)
 	fd_set rfd;
 	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing;
 	struct timespec seltv, *tv, now, lastblink, trigger;
-	double timeout;
+	double timeout, tt;
 
 	/* Waiting for window mapping */
 	do {
@@ -1954,7 +2976,9 @@ run(void)
 
 	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
 		FD_ZERO(&rfd);
-		FD_SET(ttyfd, &rfd);
+		/* the extensions suspend reading from the tty */
+		if (!ttysuspended)
+			FD_SET(ttyfd, &rfd);
 		FD_SET(xfd, &rfd);
 
 		if (XPending(xw.dpy))
@@ -1995,15 +3019,21 @@ run(void)
 		 * maximum latency intervals during `cat huge.txt`, and perfect
 		 * sync with periodic updates from animations/key-repeats/etc.
 		 */
-		if (FD_ISSET(ttyfd, &rfd) || xev) {
+		timerfired = 0;
+		tt = runtimers(now);
+
+		if (FD_ISSET(ttyfd, &rfd) || xev || timerfired) {
 			if (!drawing) {
 				trigger = now;
 				drawing = 1;
 			}
 			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
 			          / maxlatency * minlatency;
-			if (timeout > 0)
+			if (timeout > 0) {
+				if (tt >= 0 && tt < timeout)
+					timeout = tt;
 				continue;  /* we have time, try to find idle */
+			}
 		}
 
 		/* idle detected or maxlatency exhausted -> draw */
@@ -2023,6 +3053,8 @@ run(void)
 		draw();
 		XFlush(xw.dpy);
 		drawing = 0;
+		if (tt >= 0 && (timeout < 0 || tt < timeout))
+			timeout = tt;
 	}
 }
 
@@ -2037,6 +3069,337 @@ usage(void)
 	    " [-n name] [-o file]\n"
 	    "          [-T title] [-t title] [-w windowid] -l line"
 	    " [stty_args ...]\n", argv0, argv0);
+}
+
+/* ------------------------------------------------------------------ */
+/* X resources, read like urxvt does                                    */
+/* ------------------------------------------------------------------ */
+
+/* derived from the perl extension list */
+int selectionext, matcherenabled, confirmpasteext, readlineext;
+int matcherbutton = 2;
+uint matchermask, matcherstate;
+
+static XrmDatabase xrdb;
+
+static char *
+xres(const char *name)
+{
+	char n[256], c[256], *type;
+	XrmValue v;
+
+	if (!xrdb)
+		return NULL;
+	/* st.<name> wins over URxvt.<name> */
+	snprintf(n, sizeof(n), "st.%s", name);
+	snprintf(c, sizeof(c), "St.%s", name);
+	if (XrmGetResource(xrdb, n, c, &type, &v) && v.addr)
+		return v.addr;
+	snprintf(n, sizeof(n), "%s.%s", opt_name ? opt_name : resname, name);
+	snprintf(c, sizeof(c), "%s.%s", opt_class ? opt_class : resclass, name);
+	if (XrmGetResource(xrdb, n, c, &type, &v) && v.addr)
+		return v.addr;
+	return NULL;
+}
+
+static int
+xresbool(const char *name, int *dst)
+{
+	char *v = xres(name);
+
+	if (!v)
+		return 0;
+	*dst = !strcasecmp(v, "true") || !strcasecmp(v, "yes") ||
+	       !strcasecmp(v, "on") || !strcmp(v, "1");
+	return 1;
+}
+
+static int
+xresint(const char *name, int *dst)
+{
+	char *v = xres(name);
+
+	if (!v)
+		return 0;
+	*dst = strtol(v, NULL, 0);
+	return 1;
+}
+
+static void
+xresstr(const char *name, char **dst)
+{
+	char *v = xres(name);
+
+	if (v)
+		*dst = v;
+}
+
+static void
+xrescolor(const char *name, int idx)
+{
+	char *v = xres(name);
+
+	if (v)
+		colorname[idx] = v;
+}
+
+/* URxvt.geometry, invalid sizes are ignored */
+static void
+parsegeometry(const char *s)
+{
+	int x, y;
+	uint w, h;
+
+	xw.gm = XParseGeometry(s, &x, &y, &w, &h);
+	if (xw.gm & XValue)
+		xw.l = x;
+	if (xw.gm & YValue)
+		xw.t = y;
+	if ((xw.gm & WidthValue) && (int)w > 0)
+		cols = w;
+	if ((xw.gm & HeightValue) && (int)h > 0)
+		rows = h;
+}
+
+static int
+keysymresources(XrmDatabase *db, XrmBindingList b, XrmQuarkList q,
+                XrmRepresentation *type, XrmValue *v, XPointer closure)
+{
+	int i, onlyactions = closure != NULL;
+	char *colon;
+
+	/* <prefix> keysym <spec> */
+	for (i = 0; q[i] != NULLQUARK; i++) {
+		if (!strcmp(XrmQuarkToString(q[i]), "keysym") &&
+		    q[i + 1] != NULLQUARK && q[i + 2] == NULLQUARK) {
+			/* urxvt's plain string remaps work around urxvt */
+			colon = strchr(v->addr, ':');
+			if (onlyactions && (!colon || !strncmp(v->addr, "string:", 7) ||
+			    !strncmp(v->addr, "command:", 8) ||
+			    !strncmp(v->addr, "builtin", 7)))
+				break;
+			ukbind(XrmQuarkToString(q[i + 1]), v->addr);
+			break;
+		}
+	}
+	return False;
+}
+
+/* rxvt_term::init_resources: the perl-ext-common/perl-ext lists */
+static void
+parseperlext(const char *list)
+{
+	static const struct { const char *name; int ext; } exts[] = {
+		{ "selection", EXT_SELECTION },
+		{ "readline", EXT_READLINE },
+		{ "searchable-scrollback", EXT_SEARCHABLE },
+		{ "confirm-paste", EXT_CONFIRMPASTE },
+		{ "matcher", EXT_MATCHER },
+		{ "resize-font", EXT_RESIZEFONT },
+		{ "keyboard-select", EXT_KBDSELECT },
+		{ "option-popup", EXT_OPTIONPOPUP },
+		{ "selection-popup", EXT_SELPOPUP },
+	};
+	char *s, *tok, *save = NULL, *p;
+	int i, j, del;
+
+	if (!list)
+		return;
+	s = xstrdup(list);
+	for (tok = strtok_r(s, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+		while (*tok == ' ')
+			tok++;
+		if (!strcmp(tok, "default")) {
+			extensions |= EXT_SELECTION | EXT_OPTIONPOPUP | EXT_SELPOPUP |
+			              EXT_READLINE | EXT_SEARCHABLE | EXT_CONFIRMPASTE;
+			/* extensions referenced by keysym actions */
+			for (j = 0; j < nukeys; j++) {
+				p = ukeys[j].action;
+				if (!strncmp(p, "string:", 7) || !strncmp(p, "command:", 8) ||
+				    !strncmp(p, "builtin", 7) || !strncmp(p, "perl:", 5))
+					continue;
+				for (i = 0; i < LEN(exts); i++) {
+					if (!strncmp(p, exts[i].name, strlen(exts[i].name)) &&
+					    p[strlen(exts[i].name)] == ':')
+						extensions |= exts[i].ext;
+				}
+			}
+			continue;
+		}
+		del = *tok == '-' || *tok == '/';
+		if (del)
+			tok++;
+		if ((p = strchr(tok, '<'))) /* arguments: matcher<1> */
+			*p = '\0';
+		for (i = 0; i < LEN(exts); i++) {
+			if (strcmp(tok, exts[i].name))
+				continue;
+			if (del)
+				extensions &= ~exts[i].ext;
+			else
+				extensions |= exts[i].ext;
+			if (!del && p && exts[i].ext == EXT_MATCHER)
+				matcherbuttonres = xstrdup(p + 1);
+		}
+	}
+	free(s);
+}
+
+static void
+xloadresources(void)
+{
+	char *rm, *v, *e, *ext1 = NULL, *ext2 = NULL, *mb, name[32];
+	int i;
+
+	XrmInitialize();
+	if ((rm = XResourceManagerString(xw.dpy)))
+		xrdb = XrmGetStringDatabase(rm);
+
+	if ((v = xres("geometry")))
+		parsegeometry(v);
+	xresstr("font", &font);
+	xresint("letterSpace", &letterspace);
+	xresint("lineSpace", &linespace);
+	xresint("internalBorder", &borderpx);
+	xresint("saveLines", &savelines);
+	xresint("depth", &depth);
+	xresstr("termName", &termname);
+	xresbool("secondaryScreen", &allowaltscreen);
+	xresbool("secondaryScroll", &secondaryscroll);
+	xresbool("scrollTtyOutput", &scrollttyoutput);
+	xresbool("scrollTtyKeypress", &scrollttykeypress);
+	xresbool("scrollWithBuffer", &scrollwithbuffer);
+	xresbool("mouseWheelScrollPage", &mousewheelscrollpage);
+	xresbool("pastableTabs", &pastabletabs);
+	xresbool("urgentOnBell", &urgentonbell);
+	xresbool("visualBell", &visualbell);
+	xresstr("cutchars", &cutchars);
+	if (xresint("multiClickTime", &i))
+		multiclicktime = i;
+	xresstr("modifier", &modifier);
+	xresbool("secondaryWheel", &secondarywheel);
+	if (xresbool("cursorUnderline", &i) && i)
+		cursorshape = 4;
+
+	/* colours, "[alpha]colour" for the background */
+	for (i = 0; i < 16; i++) {
+		snprintf(name, sizeof(name), "color%d", i);
+		xrescolor(name, i);
+	}
+	xrescolor("foreground", defaultfg);
+	xrescolor("cursorColor", defaultcs);
+	if ((v = xres("background"))) {
+		if (*v == '[' && (e = strchr(v, ']'))) {
+			bgalpha = strtod(v + 1, NULL) / 100.0;
+			LIMIT(bgalpha, 0.0, 1.0);
+			v = e + 1;
+		} else {
+			bgalpha = 1.0;
+		}
+		colorname[defaultbg] = v;
+	}
+	if ((v = xres("cursorColor2"))) {
+		colorname[257] = v;
+		cursorcolor2 = 257;
+	}
+
+	/* extensions and their resources */
+	xresstr("url-launcher", &urllauncher);
+	xresstr("matcher.launcher", &urllauncher);
+	xresbool("keyboard-select.clipboard", &kbdselectclipboard);
+	xresint("resize-font.step", &fontstep);
+
+	/* key bindings: config.h, then URxvt.keysym.* */
+	for (i = 0; i < LEN(keysyms); i++)
+		ukbind(keysyms[i][0], keysyms[i][1]);
+	if (xrdb) {
+		XrmName names[3];
+		XrmClass classes[3];
+
+		names[0] = XrmStringToQuark(resname);
+		classes[0] = XrmStringToQuark(resclass);
+		names[1] = classes[1] = NULLQUARK;
+		XrmEnumerateDatabase(xrdb, names, classes, XrmEnumAllLevels,
+		                     keysymresources, (XPointer)1);
+		names[0] = XrmStringToQuark("st");
+		classes[0] = XrmStringToQuark("St");
+		XrmEnumerateDatabase(xrdb, names, classes, XrmEnumAllLevels,
+		                     keysymresources, NULL);
+	}
+
+	ext1 = xres("perl-ext-common");
+	ext2 = xres("perl-ext");
+	if (!ext1 && !ext2)
+		ext1 = perlext;
+	parseperlext(ext1);
+	parseperlext(ext2);
+
+	/* default bindings of the extensions */
+	if (extenabled(EXT_SEARCHABLE)) {
+		v = xres("searchable-scrollback");
+		ukbind(v ? v : "M-s", "searchable-scrollback:start");
+	}
+	if (extenabled(EXT_RESIZEFONT)) {
+		static const char *rf[][2] = {
+			{ "smaller", "C-minus" }, { "bigger", "C-plus" },
+			{ "reset", "C-equal" }, { "show", "C-question" },
+		};
+		char act[64], res[64];
+
+		for (i = 0; i < LEN(rf); i++) {
+			snprintf(res, sizeof(res), "resize-font.%s", rf[i][0]);
+			snprintf(act, sizeof(act), "resize-font:%s", rf[i][0]);
+			v = xres(res);
+			if (!ukbound(v ? v : rf[i][1]))
+				ukbind(v ? v : rf[i][1], act);
+		}
+	}
+
+	selectionext = extenabled(EXT_SELECTION);
+	readlineext = extenabled(EXT_READLINE);
+	confirmpasteext = extenabled(EXT_CONFIRMPASTE);
+	matcherenabled = extenabled(EXT_MATCHER);
+
+	/* URxvt.matcher.button: [CSM]*<number> */
+	mb = xres("matcher.button");
+	if (!mb)
+		mb = matcherbuttonres;
+	matcherbutton = 2;
+	matcherstate = 0;
+	for (v = mb; v && *v; v++) {
+		if (isdigit((uchar)*v))
+			matcherbutton = *v - '0';
+		else if (*v == 'C')
+			matcherstate |= ControlMask;
+		else if (*v == 'S')
+			matcherstate |= ShiftMask;
+		else if (*v == 'M')
+			matcherstate |= MATCHERMETA;
+	}
+}
+
+/* COLORFGBG like urxvt (vim uses it to guess the background) */
+static void
+xsetenvurxvt(void)
+{
+	char buf[64], fstr[16] = "default", bstr[16] = "default";
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		if (dc.col[defaultfg].pixel == dc.col[i].pixel) {
+			snprintf(fstr, sizeof(fstr), "%d", i);
+			break;
+		}
+	}
+	for (i = 0; i < 16; i++) {
+		if (dc.col[defaultbg].pixel == dc.col[i].pixel) {
+			snprintf(bstr, sizeof(bstr), "default;%d", i);
+			break;
+		}
+	}
+	snprintf(buf, sizeof(buf), "%s;%s", fstr, bstr);
+	setenv("COLORFGBG", buf, 1);
+	setenv("COLORTERM", "truecolor", 1);
 }
 
 int
@@ -2061,8 +3424,7 @@ main(int argc, char *argv[])
 		opt_font = EARGF(usage());
 		break;
 	case 'g':
-		xw.gm = XParseGeometry(EARGF(usage()),
-				&xw.l, &xw.t, &cols, &rows);
+		opt_geometry = EARGF(usage());
 		break;
 	case 'i':
 		xw.isfixed = 1;
@@ -2099,11 +3461,19 @@ run:
 
 	setlocale(LC_CTYPE, "");
 	XSetLocaleModifiers("");
+
+	if (!(xw.dpy = XOpenDisplay(NULL)))
+		die("can't open display\n");
+	xloadresources();
+	if (opt_geometry)
+		parsegeometry(opt_geometry);
+
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	tnew(cols, rows);
 	xinit(cols, rows);
 	xsetenv();
+	xsetenvurxvt();
 	selinit();
 	run();
 

@@ -1,12 +1,28 @@
 /* See LICENSE file for copyright and license details. */
 
 /*
+ * This st behaves like rxvt-unicode. Every value below is the default for
+ * the corresponding urxvt resource, and is overridden at startup by the
+ * X resources (URxvt.<name>, or st.<name> to override only st), exactly
+ * like urxvt reads them.  The defaults mirror ~/.Xresources so that st
+ * looks the same even when the resource database isn't loaded.
+ */
+
+/* X resource name and class */
+static char *resname = "urxvt";
+static char *resclass = "URxvt";
+
+/*
  * appearance
  *
- * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
+ * URxvt.font: a comma separated urxvt font list, the first font defines
+ * the cell size, the others are tried (shrunk to the cell height) for
+ * characters missing in the first one, before fontconfig fallback.
  */
-static char *font = "Liberation Mono:pixelsize=12:antialias=true:autohint=true";
-static int borderpx = 2;
+static char *font = "xft:Consolas:pixelsize=11, xft:symbola:size=11";
+static int letterspace = 0;   /* URxvt.letterSpace */
+static int linespace = 0;     /* URxvt.lineSpace */
+static int borderpx = 2;      /* URxvt.internalBorder */
 
 /*
  * What program is execed by st depends of these precedence rules:
@@ -25,22 +41,13 @@ char *stty_args = "stty raw pass8 nl -echo -iexten -cstopb 38400";
 /* identification sequence returned in DA and DECID */
 char *vtiden = "\033[?6c";
 
-/* Kerning / character bounding-box multipliers */
-static float cwscale = 1.0;
-static float chscale = 1.0;
+/* URxvt.cutchars: delimiters for double click word selection */
+char *cutchars = "\"&'()*,;<=>?@[\\]^`{|}";
 
-/*
- * word delimiter string
- *
- * More advanced example: L" `'\"()[]{}"
- */
-wchar_t *worddelimiters = L" ";
+/* URxvt.multiClickTime (ms) */
+static unsigned int multiclicktime = 500;
 
-/* selection timeouts (in milliseconds) */
-static unsigned int doubleclicktimeout = 300;
-static unsigned int tripleclicktimeout = 600;
-
-/* alt screens */
+/* URxvt.secondaryScreen */
 int allowaltscreen = 1;
 
 /* allow certain non-interactive (insecure) window operations such as:
@@ -67,13 +74,12 @@ static unsigned int blinktimeout = 800;
  */
 static unsigned int cursorthickness = 2;
 
-/*
- * bell volume. It must be a value between -100 and 100. Use 0 for disabling
- * it
- */
+/* bell: XBell volume (urxvt uses 0, the base volume) */
 static int bellvolume = 0;
+static int urgentonbell = 0;  /* URxvt.urgentOnBell */
+static int visualbell = 0;    /* URxvt.visualBell */
 
-/* default TERM value */
+/* TERM: URxvt.termName (rxvt-256color) is not used, st is not rxvt */
 char *termname = "st-256color";
 
 /*
@@ -93,37 +99,52 @@ char *termname = "st-256color";
  */
 unsigned int tabspaces = 8; /* must be > 0 */
 
+/* URxvt.pastableTabs: tabs are kept in the selection */
+int pastabletabs = 1;
+
+/* scrollback */
+int savelines = 12000;       /* URxvt.saveLines */
+int scrollttyoutput = 1;     /* URxvt.scrollTtyOutput */
+int scrollttykeypress = 0;   /* URxvt.scrollTtyKeypress */
+int scrollwithbuffer = 0;    /* URxvt.scrollWithBuffer */
+int secondaryscroll = 0;     /* URxvt.secondaryScroll */
+static int mousewheelscrollpage = 0; /* URxvt.mouseWheelScrollPage */
+
+/* URxvt.depth: 32 enables the [alpha] of the background */
+static int depth = 32;
+/* background alpha, URxvt.background: [87]#000000 */
+static float bgalpha = 0.87;
+
 /* Terminal colors (16 first used in escape sequence) */
 static const char *colorname[] = {
 	/* 8 normal colors */
-	"black",
-	"red3",
-	"green3",
-	"yellow3",
-	"blue2",
-	"magenta3",
-	"cyan3",
-	"gray90",
+	"#282a2e",
+	"#a54242",
+	"#8c9440",
+	"#de935f",
+	"#5f819d",
+	"#85678f",
+	"#5e8d87",
+	"#707880",
 
 	/* 8 bright colors */
-	"gray50",
-	"red",
-	"green",
-	"yellow",
-	"#5c5cff",
-	"magenta",
-	"cyan",
-	"white",
+	"#373b41",
+	"#cc6666",
+	"#b5bd68",
+	"#f0c674",
+	"#81a2be",
+	"#b294bb",
+	"#8abeb7",
+	"#c5c8c6",
 
 	[255] = 0,
 
 	/* more colors can be added after 255 to use with DefaultXX */
-	"#cccccc",
-	"#555555",
-	"gray90", /* default foreground colour */
-	"black", /* default background colour */
+	"#c5c8c6", /* 256: cursorColor */
+	"#555555", /* 257: unused */
+	"#c5c8c6", /* 258: foreground */
+	"#000000", /* 259: background */
 };
-
 
 /*
  * Default colors (colorname index)
@@ -133,6 +154,12 @@ unsigned int defaultfg = 258;
 unsigned int defaultbg = 259;
 unsigned int defaultcs = 256;
 static unsigned int defaultrcs = 257;
+/* cursorColor2, the text under the block cursor (urxvt: background) */
+static unsigned int cursorcolor2 = 259;
+
+/* urxvt overlays: black on yellow */
+unsigned int overlayfg = 0;
+unsigned int overlaybg = 11; /* urxvt shows the bright yellow */
 
 /*
  * Default shape of cursor
@@ -144,18 +171,19 @@ static unsigned int defaultrcs = 257;
 static unsigned int cursorshape = 2;
 
 /*
- * Default columns and rows numbers
+ * Default columns and rows numbers (URxvt.geometry; invalid sizes like
+ * the "-2" in 80x-2 are ignored)
  */
-
 static unsigned int cols = 80;
 static unsigned int rows = 24;
 
 /*
  * Default colour and shape of the mouse cursor
+ * (urxvt: pointerColor = foreground, pointerColor2 = background)
  */
 static unsigned int mouseshape = XC_xterm;
-static unsigned int mousefg = 7;
-static unsigned int mousebg = 0;
+static unsigned int mousefg = 258;
+static unsigned int mousebg = 259;
 
 /*
  * Color used to display font attributes when fontconfig selected a font which
@@ -163,44 +191,55 @@ static unsigned int mousebg = 0;
  */
 static unsigned int defaultattr = 11;
 
-/*
- * Force mouse select/shortcuts while mask is active (when MODE_MOUSE is set).
- * Note that if you want to use ShiftMask with selmasks, set this to an other
- * modifier, set to 0 to not use it.
- */
-static uint forcemousemod = ShiftMask;
+/* URxvt.modifier: which modifier is Meta (NULL: Meta, then Alt) */
+static char *modifier = NULL;
 
 /*
- * Internal mouse shortcuts.
- * Beware that overloading Button1 will disable the selection.
+ * URxvt.secondaryWheel: on the alternate screen (without mouse reporting)
+ * the mouse wheel sends cursor up/down keys instead of scrolling
  */
-static MouseShortcut mshortcuts[] = {
-	/* mask                 button   function        argument       release */
-	{ XK_ANY_MOD,           Button2, selpaste,       {.i = 0},      1 },
-	{ ShiftMask,            Button4, ttysend,        {.s = "\033[5;2~"} },
-	{ XK_ANY_MOD,           Button4, ttysend,        {.s = "\031"} },
-	{ ShiftMask,            Button5, ttysend,        {.s = "\033[6;2~"} },
-	{ XK_ANY_MOD,           Button5, ttysend,        {.s = "\005"} },
+static int secondarywheel = 1;
+
+/*
+ * perl extensions (URxvt.perl-ext-common), "default" is: selection,
+ * option-popup, selection-popup, readline, searchable-scrollback and
+ * confirm-paste. option-popup and selection-popup are not implemented.
+ */
+static char *perlext = "default,matcher,resize-font,keyboard-select";
+
+/* URxvt.url-launcher and URxvt.matcher.button */
+char *urllauncher = "/usr/bin/xdg-open";
+static char *matcherbuttonres = "1";
+
+/* URxvt.keyboard-select.clipboard */
+int kbdselectclipboard = 0;
+
+/* URxvt.resize-font.step */
+static int fontstep = 2;
+
+/*
+ * Key bindings in urxvt keysym syntax (modifiers only need to be a subset
+ * of the ones pressed, like in urxvt). URxvt.keysym.* resources are only
+ * used for extension actions ("perl:..." or "extension:action"): the plain
+ * string remaps in ~/.Xresources only exist to work around urxvt's own key
+ * sequences, st sends xterm style sequences by itself. st.keysym.* resources
+ * are used as they are.
+ */
+static const char *keysyms[][2] = {
+	{ "M-Escape",      "perl:keyboard-select:activate" },
+	{ "C-minus",       "resize-font:smaller" },
+	{ "C-plus",        "resize-font:bigger" },
+	{ "C-equal",       "resize-font:reset" },
+	{ "C-question",    "resize-font:show" },
 };
 
-/* Internal keyboard shortcuts. */
-#define MODKEY Mod1Mask
-#define TERMMOD (ControlMask|ShiftMask)
-
+/*
+ * st's own keyboard shortcuts, tried after everything urxvt does.
+ * urxvt has none of these, so neither has this configuration.
+ */
 static Shortcut shortcuts[] = {
 	/* mask                 keysym          function        argument */
-	{ XK_ANY_MOD,           XK_Break,       sendbreak,      {.i =  0} },
-	{ ControlMask,          XK_Print,       toggleprinter,  {.i =  0} },
-	{ ShiftMask,            XK_Print,       printscreen,    {.i =  0} },
-	{ XK_ANY_MOD,           XK_Print,       printsel,       {.i =  0} },
-	{ TERMMOD,              XK_Prior,       zoom,           {.f = +1} },
-	{ TERMMOD,              XK_Next,        zoom,           {.f = -1} },
-	{ TERMMOD,              XK_Home,        zoomreset,      {.f =  0} },
-	{ TERMMOD,              XK_C,           clipcopy,       {.i =  0} },
-	{ TERMMOD,              XK_V,           clippaste,      {.i =  0} },
-	{ TERMMOD,              XK_Y,           selpaste,       {.i =  0} },
-	{ ShiftMask,            XK_Insert,      selpaste,       {.i =  0} },
-	{ TERMMOD,              XK_Num_Lock,    numlock,        {.i =  0} },
+	{ XK_ANY_MOD,           XK_VoidSymbol,  NULL,           {.i =  0} },
 };
 
 /*
@@ -229,12 +268,6 @@ static Shortcut shortcuts[] = {
  * to be mapped below, add them to this array.
  */
 static KeySym mappedkeys[] = { -1 };
-
-/*
- * State bits to ignore when matching key or button events.  By default,
- * numlock (Mod2Mask) and keyboard layout (XK_SWITCH_MOD) are ignored.
- */
-static uint ignoremod = Mod2Mask|XK_SWITCH_MOD;
 
 /*
  * This is the huge key array which defines all compatibility to the Linux
@@ -454,21 +487,7 @@ static Key key[] = {
 };
 
 /*
- * Selection types' masks.
- * Use the same masks as usual.
- * Button1Mask is always unset, to make masks match between ButtonPress.
- * ButtonRelease and MotionNotify.
- * If no match is found, regular selection is used.
+ * State bits to ignore when matching key or button events.  By default,
+ * numlock (Mod2Mask) and keyboard layout (XK_SWITCH_MOD) are ignored.
  */
-static uint selmasks[] = {
-	[SEL_RECTANGULAR] = Mod1Mask,
-};
-
-/*
- * Printable characters in ASCII, used to estimate the advance width
- * of single wide characters.
- */
-static char ascii_printable[] =
-	" !\"#$%&'()*+,-./0123456789:;<=>?"
-	"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_"
-	"`abcdefghijklmnopqrstuvwxyz{|}~";
+static uint ignoremod = Mod2Mask|XK_SWITCH_MOD;
