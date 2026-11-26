@@ -3260,6 +3260,7 @@ draw(void) {
     term.ocy = cy;
   } else {
     term.ocx = term.ocy = -1;
+    xnocursor();
   }
   xfinishdraw();
   if (vis && (ocx != term.ocx || ocy != term.ocy))
