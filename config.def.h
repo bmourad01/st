@@ -261,6 +261,10 @@ static KeySym mappedkeys[] = { -1 };
 /*
  * This is the huge key array which defines all compatibility to the Linux
  * world. Please decide about changes wisely.
+ *
+ * Insert and Delete send the same (xterm) sequences whether or not the
+ * keypad is in application mode: upstream st sends \033[P / \033[4h etc.
+ * outside of it, which shells (and remote hosts) don't understand.
  */
 static Key key[] = {
 	/* keysym           mask            string      appkey appcursor */
@@ -290,18 +294,12 @@ static Key key[] = {
 	{ XK_KP_End,        XK_ANY_MOD,     "\033[4~",       0,    0},
 	{ XK_KP_Next,       ShiftMask,      "\033[6;2~",     0,    0},
 	{ XK_KP_Next,       XK_ANY_MOD,     "\033[6~",       0,    0},
-	{ XK_KP_Insert,     ShiftMask,      "\033[2;2~",    +1,    0},
-	{ XK_KP_Insert,     ShiftMask,      "\033[4l",      -1,    0},
-	{ XK_KP_Insert,     ControlMask,    "\033[L",       -1,    0},
-	{ XK_KP_Insert,     ControlMask,    "\033[2;5~",    +1,    0},
-	{ XK_KP_Insert,     XK_ANY_MOD,     "\033[4h",      -1,    0},
-	{ XK_KP_Insert,     XK_ANY_MOD,     "\033[2~",      +1,    0},
-	{ XK_KP_Delete,     ControlMask,    "\033[M",       -1,    0},
-	{ XK_KP_Delete,     ControlMask,    "\033[3;5~",    +1,    0},
-	{ XK_KP_Delete,     ShiftMask,      "\033[2K",      -1,    0},
-	{ XK_KP_Delete,     ShiftMask,      "\033[3;2~",    +1,    0},
-	{ XK_KP_Delete,     XK_ANY_MOD,     "\033[P",       -1,    0},
-	{ XK_KP_Delete,     XK_ANY_MOD,     "\033[3~",      +1,    0},
+	{ XK_KP_Insert,     ShiftMask,      "\033[2;2~",     0,    0},
+	{ XK_KP_Insert,     ControlMask,    "\033[2;5~",     0,    0},
+	{ XK_KP_Insert,     XK_ANY_MOD,     "\033[2~",       0,    0},
+	{ XK_KP_Delete,     ControlMask,    "\033[3;5~",     0,    0},
+	{ XK_KP_Delete,     ShiftMask,      "\033[3;2~",     0,    0},
+	{ XK_KP_Delete,     XK_ANY_MOD,     "\033[3~",       0,    0},
 	{ XK_KP_Multiply,   XK_ANY_MOD,     "\033Oj",       +2,    0},
 	{ XK_KP_Add,        XK_ANY_MOD,     "\033Ok",       +2,    0},
 	{ XK_KP_Enter,      XK_ANY_MOD,     "\033OM",       +2,    0},
@@ -358,18 +356,12 @@ static Key key[] = {
 	{ XK_ISO_Left_Tab,  ShiftMask,      "\033[Z",        0,    0},
 	{ XK_Return,        Mod1Mask,       "\033\r",        0,    0},
 	{ XK_Return,        XK_ANY_MOD,     "\r",            0,    0},
-	{ XK_Insert,        ShiftMask,      "\033[4l",      -1,    0},
-	{ XK_Insert,        ShiftMask,      "\033[2;2~",    +1,    0},
-	{ XK_Insert,        ControlMask,    "\033[L",       -1,    0},
-	{ XK_Insert,        ControlMask,    "\033[2;5~",    +1,    0},
-	{ XK_Insert,        XK_ANY_MOD,     "\033[4h",      -1,    0},
-	{ XK_Insert,        XK_ANY_MOD,     "\033[2~",      +1,    0},
-	{ XK_Delete,        ControlMask,    "\033[M",       -1,    0},
-	{ XK_Delete,        ControlMask,    "\033[3;5~",    +1,    0},
-	{ XK_Delete,        ShiftMask,      "\033[2K",      -1,    0},
-	{ XK_Delete,        ShiftMask,      "\033[3;2~",    +1,    0},
-	{ XK_Delete,        XK_ANY_MOD,     "\033[P",       -1,    0},
-	{ XK_Delete,        XK_ANY_MOD,     "\033[3~",      +1,    0},
+	{ XK_Insert,        ShiftMask,      "\033[2;2~",     0,    0},
+	{ XK_Insert,        ControlMask,    "\033[2;5~",     0,    0},
+	{ XK_Insert,        XK_ANY_MOD,     "\033[2~",       0,    0},
+	{ XK_Delete,        ControlMask,    "\033[3;5~",     0,    0},
+	{ XK_Delete,        ShiftMask,      "\033[3;2~",     0,    0},
+	{ XK_Delete,        XK_ANY_MOD,     "\033[3~",       0,    0},
 	{ XK_BackSpace,     XK_NO_MOD,      "\177",          0,    0},
 	{ XK_BackSpace,     Mod1Mask,       "\033\177",      0,    0},
 	{ XK_Home,          ShiftMask,      "\033[2J",       0,   -1},
