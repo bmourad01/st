@@ -423,7 +423,7 @@ base64dec(const char *src) {
   ((X).row > (Y).row || ((X).row == (Y).row && (X).col > (Y).col))
 #define ROWCOL_IS_BEFORE(X, Y)                                                 \
   ((X).row < (Y).row || ((X).row == (Y).row && (X).col < (Y).col))
-#define NOCHAR(g) ((g).mode & (ATTR_WDUMMY | ATTR_TABPAD))
+#define NOCHAR(g) ((g).mode & (ATTR_WDUMMY | ATTR_TABPAD | ATTR_IMAGE))
 
 void
 selinit(void) {
@@ -2024,7 +2024,7 @@ tsetmode(int priv, int set, const int *args, int narg) {
 void
 csihandle(void) {
   char buf[40];
-  int len;
+  int len, cw, ch;
 
   if (csiescseq.priv == 2)
     return; /* CSI > ... (DA2, modifyOtherKeys, ...) */
@@ -2233,6 +2233,26 @@ csihandle(void) {
       tcursor(CURSOR_LOAD);
     }
     break;
+  case 't': /* XTWINOPS: only the size reports */
+    if (csiescseq.priv)
+      break;
+    xcellsize(&cw, &ch);
+    switch (csiescseq.arg[0]) {
+    case 14: /* text area size in pixels */
+      len = snprintf(buf, sizeof(buf), "\033[4;%d;%dt", term.row * ch,
+                     term.col * cw);
+      ttywrite(buf, len, 0);
+      break;
+    case 16: /* cell size in pixels */
+      len = snprintf(buf, sizeof(buf), "\033[6;%d;%dt", ch, cw);
+      ttywrite(buf, len, 0);
+      break;
+    case 18: /* text area size in characters */
+      len = snprintf(buf, sizeof(buf), "\033[8;%d;%dt", term.row, term.col);
+      ttywrite(buf, len, 0);
+      break;
+    }
+    break;
   case ' ':
     switch (csiescseq.mode[1]) {
     case 'q': /* DECSCUSR -- Set Cursor Style */
@@ -2297,6 +2317,174 @@ osc_color_response(int num, int index, int is_osc4) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* inline images (iTerm2 protocol)                                      */
+/* ------------------------------------------------------------------ */
+
+/* base64 decode, returns the length */
+static size_t
+b64decode(const char *src, size_t n, uchar *dst) {
+  static signed char tab[256];
+  static int init;
+  size_t i, o = 0;
+  unsigned v = 0;
+  int bits = 0, c;
+
+  if (!init) {
+    memset(tab, -1, sizeof(tab));
+    for (i = 0; i < 64; i++)
+      tab[(uchar) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567"
+                  "89+/"[i]] = i;
+    tab['-'] = 62; /* url safe variant */
+    tab['_'] = 63;
+    init = 1;
+  }
+  for (i = 0; i < n; i++) {
+    if ((c = tab[(uchar)src[i]]) < 0)
+      continue; /* padding, whitespace */
+    v = (v << 6) | c;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      dst[o++] = (v >> bits) & 0xff;
+    }
+  }
+  return o;
+}
+
+/* an iTerm2 size: N (cells), Npx, N% or auto (-1), in pixels */
+static int
+imgsize(const char *v, int cell, int cells) {
+  char *end;
+  long n;
+
+  if (!v || !strcmp(v, "auto"))
+    return -1;
+  n = strtol(v, &end, 10);
+  if (n <= 0)
+    return -1;
+  if (!strcmp(end, "px"))
+    return n;
+  if (!strcmp(end, "%"))
+    return cells * cell * MIN(n, 100) / 100;
+  return n * cell;
+}
+
+/*
+ * OSC 1337 ; File = name=..;size=..;width=..;height=..;
+ *                   preserveAspectRatio=..;inline=1 : base64 data
+ *
+ * The image is put into the cells it covers (one tile per cell), starting
+ * at the cursor, scrolling like text does. The cursor ends up on the last
+ * row of the image, after it.
+ */
+void
+timage(char *args) {
+  char *data, *p, *key, *val, *save = NULL, *width = NULL, *height = NULL;
+  int isinline = 0, keep = 1, cw, ch, w, h, slot, cols, rows, r, c, x0, y;
+  uchar *bin;
+  size_t n;
+  Glyph *gp;
+
+  if (!(data = strchr(args, ':')))
+    return;
+  *data++ = '\0';
+
+  for (p = strtok_r(args, ";", &save); p; p = strtok_r(NULL, ";", &save)) {
+    key = p;
+    if (!(val = strchr(p, '=')))
+      continue;
+    *val++ = '\0';
+    if (!strcmp(key, "inline"))
+      isinline = atoi(val);
+    else if (!strcmp(key, "width"))
+      width = val;
+    else if (!strcmp(key, "height"))
+      height = val;
+    else if (!strcmp(key, "preserveAspectRatio"))
+      keep = atoi(val);
+  }
+  if (!isinline)
+    return; /* file downloads are not supported */
+
+  n = strlen(data);
+  bin = xmalloc(n / 4 * 3 + 3);
+  n = b64decode(data, n, bin);
+
+  xcellsize(&cw, &ch);
+  w = imgsize(width, cw, term.col);
+  h = imgsize(height, ch, term.row);
+  slot = xloadimage(bin, n, &w, &h, keep, term.col * cw);
+  free(bin);
+  if (slot <= 0)
+    return;
+
+  cols = MIN(DIVCEIL(w, cw), 255);
+  rows = MIN(DIVCEIL(h, ch), 255);
+  x0 = term.c.x;
+  cols = MIN(cols, term.col - x0);
+  y = term.c.y;
+
+  tzeroscroll();
+  for (r = 0; r < rows; r++) {
+    for (c = 0; c < cols; c++) {
+      gp = &term.line[y][x0 + c];
+      if (selected(x0 + c, y))
+        selclearspan();
+      if ((gp->mode & ATTR_TABPAD) || gp->u == '\t')
+        tuntab(term.line[y], x0 + c);
+      if ((gp->mode & ATTR_WDUMMY) && x0 + c > 0) {
+        term.line[y][x0 + c - 1].u = ' ';
+        term.line[y][x0 + c - 1].mode &= ~ATTR_WIDE;
+      }
+      if ((gp->mode & ATTR_WIDE) && x0 + c + 1 < term.col) {
+        term.line[y][x0 + c + 1].u = ' ';
+        term.line[y][x0 + c + 1].mode &= ~ATTR_WDUMMY;
+      }
+      *gp = term.c.attr;
+      gp->mode = ATTR_SET | ATTR_IMAGE;
+      gp->u = IMGTILE(slot, r, c);
+    }
+    term.dirty[y] = 1;
+    if (r < rows - 1) {
+      if (y == term.bot)
+        tscrollup(term.top, 1);
+      else
+        y = MIN(y + 1, term.row - 1);
+    }
+  }
+
+  tmoveto(x0 + cols, y);
+  if (x0 + cols >= term.col) {
+    tmoveto(term.col - 1, y);
+    term.c.state |= CURSOR_WRAPNEXT;
+  }
+}
+
+/* mark the image slots that are still shown somewhere */
+void
+timagesused(uchar *used, int n) {
+  int y, x, i, slot;
+  Line l;
+
+  for (i = 0; i < 2; i++) {
+    for (y = 0; y < term.row; y++) {
+      l = i ? term.alt[y] : term.line[y];
+      for (x = 0; x < term.col; x++) {
+        if ((l[x].mode & ATTR_IMAGE) && (slot = IMGSLOT(l[x].u)) < n)
+          used[slot] = 1;
+      }
+    }
+  }
+  for (y = 1; y <= term.histn; y++) {
+    l = HLINE(y);
+    for (x = 0; x < term.col; x++) {
+      if ((l[x].mode & ATTR_IMAGE) && (slot = IMGSLOT(l[x].u)) < n)
+        used[slot] = 1;
+    }
+  }
+}
+
 void
 strhandle(void) {
   char *p = NULL, *dec;
@@ -2309,6 +2497,15 @@ strhandle(void) {
                    {defaultcs, "cursor"}};
 
   term.esc &= ~(ESC_STR_END | ESC_STR);
+
+  /* iTerm2 inline images: OSC 1337 ; File=[args]:base64 BEL */
+  if (strescseq.type == ']' && strescseq.len > 10 &&
+      !strncmp(strescseq.buf, "1337;File=", 10)) {
+    strescseq.buf[strescseq.len] = '\0';
+    timage(strescseq.buf + 10);
+    return;
+  }
+
   strparse();
   par = (narg = strescseq.narg) ? atoi(strescseq.args[0]) : 0;
 

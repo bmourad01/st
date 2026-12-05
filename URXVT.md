@@ -45,6 +45,11 @@ Ctrl/Alt-arrow keysyms, geometry 80x-2) are not needed.
   ranger's `preview_images_method w3m`) work: like urxvt, the text is drawn
   into a child window of `$WINDOWID`, and only the cells that changed are
   copied to the window, so images stay until the text below them changes.
+* Inline images with iTerm2's protocol (`OSC 1337;File=...;inline=1:...`),
+  PNG, JPEG and WebP. The image is stored in the cells it covers, so it
+  scrolls, goes into the scrollback and is erased like text. st answers the
+  size reports `CSI 14/16/18 t` and exports `PI_IMAGE_PROTOCOL=iterm2`, so
+  pi shows images. Needs libpng, libjpeg and libwebp.
 * Mouse modes 1005 and 1015, 1010/1011 (the encodings only).
 
 ## What is deliberately different

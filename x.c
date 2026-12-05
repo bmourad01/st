@@ -21,6 +21,7 @@
 
 char *argv0;
 #include "arg.h"
+#include "image.h"
 #include "st.h"
 #include "win.h"
 
@@ -167,9 +168,10 @@ typedef struct {
 static inline ushort sixd_to_16bit(int);
 static int glyphoffset(XftFont *, FT_UInt, float);
 static void xdrawbuiltin(const Glyph *, int, int, int, Color *);
+static void xdrawimages(const Glyph *, int, int, int);
 
 /* how a cell is drawn, per cell of the run being drawn */
-enum { CELL_FONT, CELL_SPACE, CELL_RECT, CELL_LINEDRAW };
+enum { CELL_FONT, CELL_SPACE, CELL_RECT, CELL_LINEDRAW, CELL_IMAGE };
 static uchar *cellkind;
 static int xmakeglyphfontspecs(XftGlyphFontSpec *, const Glyph *, int, int,
                                int);
@@ -1876,6 +1878,11 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len,
      * the box drawing range are drawn by us, spaces not at all.
      */
     cellkind[i] = CELL_FONT;
+    if (glyphs[i].mode & ATTR_IMAGE) {
+      cellkind[i] = CELL_IMAGE;
+      xp += runewidth;
+      continue;
+    }
     if (rune == ' ' || rune == '\t' || rune == 0) {
       cellkind[i] = CELL_SPACE;
       xp += runewidth;
@@ -1990,6 +1997,156 @@ glyphoffset(XftFont *f, FT_UInt glyph, float cwidth) {
 
   XftGlyphExtents(xw.dpy, f, &glyph, 1, &g);
   return g.xOff ? ((int)cwidth - g.xOff) >> 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* inline images                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+  int used;
+  int w, h; /* size in pixels */
+  Pixmap pm;
+  Picture pic;
+} Image;
+
+static Image *images; /* slot 0 is unused */
+static int nimages;
+
+void
+xcellsize(int *w, int *h) {
+  *w = win.cw;
+  *h = win.ch;
+}
+
+static void
+xfreeimage(int slot) {
+  if (!images[slot].used)
+    return;
+  XRenderFreePicture(xw.dpy, images[slot].pic);
+  XFreePixmap(xw.dpy, images[slot].pm);
+  images[slot].used = 0;
+}
+
+/* a free slot, images no cell shows anymore are freed */
+static int
+ximageslot(void) {
+  uchar *used;
+  int i, live = 0;
+
+  for (i = 1; i < nimages; i++)
+    live += images[i].used;
+  if (live >= 32) {
+    used = xmalloc(nimages);
+    memset(used, 0, nimages);
+    timagesused(used, nimages);
+    for (i = 1; i < nimages; i++) {
+      if (images[i].used && !used[i])
+        xfreeimage(i);
+    }
+    free(used);
+  }
+  for (i = 1; i < nimages; i++) {
+    if (!images[i].used)
+      return i;
+  }
+  if (nimages >= 0xffff)
+    return -1;
+  if (!nimages)
+    nimages = 1;
+  images = xrealloc(images, (nimages + 1) * sizeof(Image));
+  memset(&images[nimages], 0, sizeof(Image));
+  return nimages++;
+}
+
+/*
+ * Decode and upload an image. *w and *h are the wanted size in pixels (-1:
+ * automatic), they return the size used. maxw limits automatic sizes.
+ */
+int
+xloadimage(const uchar *data, size_t len, int *w, int *h, int keep, int maxw) {
+  uint8_t *src, *dst;
+  int iw, ih, tw, th, slot;
+  double s;
+  XImage *xi;
+  GC gc;
+  XRenderPictFormat *fmt;
+
+  if (!(src = imgdecode(data, len, &iw, &ih)) || iw <= 0 || ih <= 0) {
+    free(src);
+    return -1;
+  }
+
+  if (*w < 0 && *h < 0) {
+    tw = iw, th = ih;
+    if (tw > maxw && maxw > 0) {
+      th = (int)((double)ih * maxw / iw + 0.5);
+      tw = maxw;
+    }
+  } else if (*h < 0) {
+    tw = *w;
+    th = (int)((double)ih * tw / iw + 0.5);
+  } else if (*w < 0) {
+    th = *h;
+    tw = (int)((double)iw * th / ih + 0.5);
+  } else if (keep) {
+    s = MIN((double)*w / iw, (double)*h / ih);
+    tw = (int)(iw * s + 0.5);
+    th = (int)(ih * s + 0.5);
+  } else {
+    tw = *w, th = *h;
+  }
+  tw = LIMIT_RET(tw, 1, 255 * win.cw);
+  th = LIMIT_RET(th, 1, 255 * win.ch);
+
+  dst = imgscale(src, iw, ih, tw, th);
+  free(src);
+  if (!dst || (slot = ximageslot()) < 0) {
+    free(dst);
+    return -1;
+  }
+
+  fmt = XRenderFindStandardFormat(xw.dpy, PictStandardARGB32);
+  images[slot].pm = XCreatePixmap(xw.dpy, xw.win, tw, th, 32);
+  gc = XCreateGC(xw.dpy, images[slot].pm, 0, NULL);
+  xi = XCreateImage(xw.dpy, fmt && xw.depth == 32 ? xw.vis : NULL, 32, ZPixmap,
+                    0, (char *)dst, tw, th, 32, tw * 4);
+  XPutImage(xw.dpy, images[slot].pm, gc, xi, 0, 0, 0, 0, tw, th);
+  XDestroyImage(xi); /* frees dst */
+  XFreeGC(xw.dpy, gc);
+  images[slot].pic =
+    XRenderCreatePicture(xw.dpy, images[slot].pm, fmt, 0, NULL);
+  images[slot].w = tw;
+  images[slot].h = th;
+  images[slot].used = 1;
+
+  *w = tw;
+  *h = th;
+  return slot;
+}
+
+/* the tiles of images in a run of cells */
+static void
+xdrawimages(const Glyph *glyphs, int len, int x, int y) {
+  int i, slot, sx, sy, w, h;
+  Picture dst = XftDrawPicture(xw.draw);
+
+  for (i = 0; i < len; i++) {
+    if (cellkind[i] != CELL_IMAGE || (glyphs[i].mode & ATTR_WDUMMY))
+      continue;
+    slot = IMGSLOT(glyphs[i].u);
+    if (slot <= 0 || slot >= nimages || !images[slot].used)
+      continue;
+    sx = IMGCOL(glyphs[i].u) * win.cw;
+    sy = IMGROW(glyphs[i].u) * win.ch;
+    w = MIN(win.cw, images[slot].w - sx);
+    h = MIN(win.ch, images[slot].h - sy);
+    if (w <= 0 || h <= 0)
+      continue;
+    XRenderComposite(xw.dpy, PictOpOver, images[slot].pic, None, dst, sx, sy, 0,
+                     0, borderpx + (x + i) * win.cw, borderpx + y * win.ch, w,
+                     h);
+  }
 }
 
 /* rxvt_font_default::draw: box drawing and unknown characters */
@@ -2201,6 +2358,7 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x,
   XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
   XSetClipRectangles(xw.dpy, dc.gc, winx, winy, &r, 1, Unsorted);
   xdrawbuiltin(cells, ncells, x, y, fg);
+  xdrawimages(cells, ncells, x, y);
   XSetClipMask(xw.dpy, dc.gc, None);
 
   /* Render underline and strikethrough. */
@@ -3250,6 +3408,8 @@ xsetenvurxvt(void) {
   snprintf(buf, sizeof(buf), "%s;%s", fstr, bstr);
   setenv("COLORFGBG", buf, 1);
   setenv("COLORTERM", "truecolor", 1);
+  /* inline images (OSC 1337) for pi, which can't detect st by itself */
+  setenv("PI_IMAGE_PROTOCOL", "iterm2", 1);
 }
 
 int
