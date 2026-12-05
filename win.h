@@ -44,5 +44,7 @@ void xximspot(int, int);
 int xgetmode(void);
 void xsetcursorcells(int);
 void xnocursor(void);
+void xcellsize(int *, int *);
+int xloadimage(const uchar *, size_t, int *, int *, int, int);
 void xsetclipboard(char *);
 void xpasteprimary(void);

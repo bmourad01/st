@@ -20,6 +20,12 @@
 
 #define MODBIT(x, set, bit) ((set) ? ((x) |= (bit)) : ((x) &= ~(bit)))
 
+/* the rune of an image cell: slot of the image, row and column of the tile */
+#define IMGTILE(s, r, c) ((Rune)(s) << 16 | (Rune)(r) << 8 | (Rune)(c))
+#define IMGSLOT(u) ((int)((u) >> 16))
+#define IMGROW(u) ((int)(((u) >> 8) & 0xff))
+#define IMGCOL(u) ((int)((u) & 0xff))
+
 #define TRUECOLOR(r, g, b) (1 << 24 | (r) << 16 | (g) << 8 | (b))
 #define IS_TRUECOL(x) (1 << 24 & (x))
 
@@ -38,6 +44,7 @@ enum glyph_attribute {
   ATTR_WDUMMY = 1 << 10,
   ATTR_SET = 1 << 11,    /* cell was written to (urxvt line_t::l) */
   ATTR_TABPAD = 1 << 12, /* padding of a stored tab character */
+  ATTR_IMAGE = 1 << 13,  /* a tile of an inline image, see IMGTILE */
   ATTR_BOLD_FAINT = ATTR_BOLD | ATTR_FAINT,
 };
 
@@ -110,6 +117,8 @@ void kscrollto(int);
 int tscrolloffset(void);
 int thistlen(void);
 int tisaltscreen(void);
+void timage(char *);
+void timagesused(uchar *, int);
 int tisrows(void);
 int tiscrlf(void);
 int tiscols(void);
