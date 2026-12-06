@@ -37,8 +37,10 @@ Ctrl/Alt-arrow keysyms, geometry 80x-2) are not needed.
   `matcher` (URLs underlined, launched with button 1),
   `keyboard-select` (M-Escape), `searchable-scrollback` (M-s),
   `resize-font` (C-minus, C-plus, C-equal, C-question),
-  `confirm-paste`, `readline` (Shift-click moves the cursor) and
-  `selection`.
+  `readline` (Shift-click moves the cursor) and `selection`.
+  `confirm-paste` exists but is off by default: answering its prompt with
+  "y" pastes a sanitized version (newlines and tabs replaced by spaces),
+  and shells already use bracketed paste.
 * Key bindings in `config.h` use urxvt's keysym syntax and matching
   (modifiers of a binding only need to be a subset of the pressed ones).
 * Images drawn into the terminal window by `w3mimgdisplay` (w3m,

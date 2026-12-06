@@ -196,8 +196,11 @@ static int secondarywheel = 1;
  * urxvt (perl) extensions, like URxvt.perl-ext-common. "default" is:
  * selection, readline, searchable-scrollback and confirm-paste. Others:
  * matcher, resize-font, keyboard-select. "-name" removes one.
+ *
+ * confirm-paste is off: its "y" answer pastes a sanitized version (newlines
+ * and tabs turned into spaces), shells use bracketed paste anyway.
  */
-static char *perlext = "default,matcher,resize-font,keyboard-select";
+static char *perlext = "default,-confirm-paste,matcher,resize-font,keyboard-select";
 
 /* matcher: program that opens URLs, and the button ([CSM]*number) */
 char *urllauncher = "/usr/bin/xdg-open";
