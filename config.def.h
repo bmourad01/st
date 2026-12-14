@@ -96,9 +96,9 @@ int pastabletabs = 1;
 
 /* scrollback */
 int savelines = 12000;
-int scrollttyoutput = 1;
-int scrollttykeypress = 0;
-int scrollwithbuffer = 0;
+int scrollttyoutput = 0;  /* jump to the bottom on output */
+int scrollttykeypress = 1; /* jump to the bottom when typing */
+int scrollwithbuffer = 1;  /* when scrolled up, stay on the same text */
 int secondaryscroll = 0;
 static int mousewheelscrollpage = 0;
 
